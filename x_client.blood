@@ -1,0 +1,1703 @@
+namespace xterm
+
+pub const DEFAULT_BEARER: str = "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
+pub const DEFAULT_HOME_GRAPHQL_ID: str = "gAjp1FPX2H4BOg7InW6LUA"
+pub const DEFAULT_LATEST_GRAPHQL_ID: str = "wMAJeFu5zFKGqVJYUtf1KA"
+pub const DEFAULT_LIKE_GRAPHQL_ID: str = "lI07N6Otwv1PhnEgXILM7A"
+pub const DEFAULT_REPOST_GRAPHQL_ID: str = "ojPdsZsimiJrUGLR1sjUtA"
+pub const DEFAULT_REPLY_GRAPHQL_ID: str = "SiM_cAu83R0wnrpmKQQSEw"
+
+const DEFAULT_USER_AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
+const JSON_MAX_RESPONSE_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+const AVATAR_MAX_RESPONSE_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+const MEDIA_MAX_RESPONSE_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+
+const HOME_FEATURES_JSON: str = r#"{"rweb_tipjar_consumption_enabled":true,"responsive_web_graphql_exclude_directive_enabled":true,"verified_phone_label_enabled":false,"creator_subscriptions_tweet_preview_api_enabled":true,"responsive_web_graphql_timeline_navigation_enabled":true,"responsive_web_graphql_skip_user_profile_image_extensions_enabled":false,"longform_notetweets_consumption_enabled":true,"responsive_web_enhance_cards_enabled":false}"#
+const REPLY_FEATURES_JSON: str = r#"{"communities_web_enable_tweet_community_results_fetch":true,"c9s_tweet_anatomy_moderator_badge_enabled":true,"responsive_web_edit_tweet_api_enabled":true,"graphql_is_translatable_rweb_tweet_is_translatable_enabled":true,"view_counts_everywhere_api_enabled":true,"longform_notetweets_consumption_enabled":true,"responsive_web_twitter_article_tweet_consumption_enabled":true,"tweet_awards_web_tipping_enabled":false,"creator_subscriptions_quote_tweet_preview_api_enabled":false,"longform_notetweets_rich_text_read_enabled":true,"longform_notetweets_inline_media_enabled":true,"rweb_tipjar_consumption_enabled":true,"responsive_web_graphql_exclude_directive_enabled":true,"verified_phone_label_enabled":false,"freedom_of_speech_not_reach_fetch_enabled":true,"standardized_nudges_misinfo":true,"tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled":true,"responsive_web_graphql_skip_user_profile_image_extensions_enabled":false,"responsive_web_graphql_timeline_navigation_enabled":true,"responsive_web_enhance_cards_enabled":false}"#
+
+@derive(std.Json)
+pub struct XAuth {
+    pub auth_token: str = "",
+    pub ct0: str = "",
+    pub bearer: str = "",
+    pub graphql_id: str = "",
+    pub latest_graphql_id: str = "",
+    pub like_graphql_id: str = "",
+    pub repost_graphql_id: str = "",
+    pub reply_graphql_id: str = "",
+}
+
+fn is_valid_cookie_val(s: str) -> bool {
+    let b: [u8] = s
+    if b.is_empty() { return false }
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch <= 0x20u8 || ch >= 0x7fu8 || ch == ';' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn XAuth.is_valid(a: XAuth) -> bool {
+    is_valid_cookie_val(a.auth_token) && is_valid_cookie_val(a.ct0)
+}
+
+pub fn XAuth.effective_bearer(a: XAuth) -> str {
+    if a.bearer.is_empty() { DEFAULT_BEARER } else { a.bearer.clone() }
+}
+
+pub fn XAuth.effective_graphql_id(a: XAuth) -> str {
+    if a.graphql_id.is_empty() { DEFAULT_HOME_GRAPHQL_ID } else { a.graphql_id.clone() }
+}
+
+pub fn XAuth.effective_latest_graphql_id(a: XAuth) -> str {
+    if a.latest_graphql_id.is_empty() { DEFAULT_LATEST_GRAPHQL_ID } else { a.latest_graphql_id.clone() }
+}
+
+pub fn XAuth.effective_like_graphql_id(a: XAuth) -> str {
+    if a.like_graphql_id.is_empty() { DEFAULT_LIKE_GRAPHQL_ID } else { a.like_graphql_id.clone() }
+}
+
+pub fn XAuth.effective_repost_graphql_id(a: XAuth) -> str {
+    if a.repost_graphql_id.is_empty() { DEFAULT_REPOST_GRAPHQL_ID } else { a.repost_graphql_id.clone() }
+}
+
+pub fn XAuth.effective_reply_graphql_id(a: XAuth) -> str {
+    if a.reply_graphql_id.is_empty() { DEFAULT_REPLY_GRAPHQL_ID } else { a.reply_graphql_id.clone() }
+}
+
+pub struct Post {
+    pub id: str,
+    pub author_name: str,
+    pub handle: str,
+    pub avatar_url: str,
+    pub text: str,
+    pub links: Vec<str>,
+    pub media_urls: Vec<str>,
+    pub quote_author: str,
+    pub quote_handle: str,
+    pub quote_text: str,
+    pub quote_avatar: str,
+    pub created_at: str,
+    pub likes: u64,
+    pub reposts: u64,
+    pub id_num: u64 = 0u64,
+    pub created_epoch_sec: Option<u64> = .None,
+    pub created_at_short: str = "",
+}
+
+fn snowflake_secs_u64(id_u: u64) -> Option<u64> {
+    if id_u < 4194304u64 { return .None }
+    let ms = (id_u >> 22) + 1288834974657u64
+    .Some(ms / 1000u64)
+}
+
+priv struct RawPost {
+    id: str,
+    author_name: str,
+    handle: str,
+    avatar_url: str,
+    text: str,
+    links: Vec<str>,
+    media_urls: Vec<str>,
+    quote_author: str,
+    quote_handle: str,
+    quote_text: str,
+    quote_avatar: str,
+    created_at: str,
+    likes: u64,
+    reposts: u64,
+}
+
+priv fn build_post(move rp: RawPost) -> Post {
+    let parsed_id: Option<u64> = try std.num.parse_u64(rp.id)
+    let id_num = parsed_id ?? 0u64
+    let created_epoch_sec: Option<u64> = if id_num > 0u64 { snowflake_secs_u64(id_num) } else { .None }
+    let created_at_short = format_created_at(rp.created_at)
+    Post {
+        id: rp.id,
+        author_name: rp.author_name,
+        handle: rp.handle,
+        avatar_url: rp.avatar_url,
+        text: rp.text,
+        links: rp.links,
+        media_urls: rp.media_urls,
+        quote_author: rp.quote_author,
+        quote_handle: rp.quote_handle,
+        quote_text: rp.quote_text,
+        quote_avatar: rp.quote_avatar,
+        created_at: rp.created_at,
+        likes: rp.likes,
+        reposts: rp.reposts,
+        id_num: id_num,
+        created_epoch_sec: created_epoch_sec,
+        created_at_short: created_at_short,
+    }
+}
+
+fn env_trimmed(name: str) -> str needs { std.sys.Env } {
+    (std.sys.Env.var(name) ?? "").trim()
+}
+
+pub fn load_auth_with_diag() -> (Option<XAuth>, str) needs { std.sys.Env, std.sys.Fs } {
+    let diag = ""
+    let tok = env_trimmed("X_AUTH_TOKEN")
+    let ct0 = env_trimmed("X_CT0")
+    if !tok.is_empty() && !ct0.is_empty() {
+        let auth = XAuth {
+            auth_token: tok,
+            ct0: ct0,
+            bearer: env_trimmed("X_BEARER"),
+            graphql_id: env_trimmed("X_HOME_GRAPHQL_ID"),
+            latest_graphql_id: env_trimmed("X_LATEST_GRAPHQL_ID"),
+            like_graphql_id: env_trimmed("X_LIKE_GRAPHQL_ID"),
+            repost_graphql_id: env_trimmed("X_REPOST_GRAPHQL_ID"),
+            reply_graphql_id: env_trimmed("X_REPLY_GRAPHQL_ID"),
+        }
+        if auth.is_valid() {
+            return (.Some(auth), "")
+        }
+        diag = "X_AUTH_TOKEN / X_CT0 env vars contain invalid characters"
+    } else if !tok.is_empty() || !ct0.is_empty() {
+        diag = "Both X_AUTH_TOKEN and X_CT0 env vars are required"
+    }
+
+    let candidates: Vec<str> = ["auth.json"]
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let h = home.trim()
+        if !h.is_empty() {
+            candidates.push("${h}/.config/xterm/auth.json")
+        }
+    }
+
+    for path in candidates {
+        let raw_opt: Option<str> = try {
+            Option<str>.Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is std.sys.IoKind.NotFound) && diag.is_empty() {
+                    diag = "${path}: unreadable"
+                }
+                Option<str>.None
+            }
+            std.Malformed { .. } => {
+                if diag.is_empty() {
+                    diag = "${path}: invalid UTF-8"
+                }
+                Option<str>.None
+            }
+        }
+        let .Some(raw) = raw_opt else { continue }
+        let dec_res = try std.json.decode<XAuth>(raw)
+        match dec_res {
+            .Ok(cfg) => {
+                let auth = XAuth {
+                    auth_token: cfg.auth_token.trim(),
+                    ct0: cfg.ct0.trim(),
+                    bearer: cfg.bearer.trim(),
+                    graphql_id: cfg.graphql_id.trim(),
+                    latest_graphql_id: cfg.latest_graphql_id.trim(),
+                    like_graphql_id: cfg.like_graphql_id.trim(),
+                    repost_graphql_id: cfg.repost_graphql_id.trim(),
+                    reply_graphql_id: cfg.reply_graphql_id.trim(),
+                }
+                if auth.is_valid() {
+                    return (.Some(auth), "")
+                }
+                diag = "${path}: auth_token or ct0 is empty or contains invalid characters"
+            }
+            .Err(e) => {
+                diag = "${path}: invalid JSON at byte ${e.at}"
+            }
+        }
+    }
+    (.None, diag)
+}
+
+pub fn load_auth() -> Option<XAuth> needs { std.sys.Env, std.sys.Fs } {
+    load_auth_with_diag().0
+}
+
+pub fn is_valid_post_id(id: str) -> bool {
+    let b: [u8] = id
+    if b.is_empty() { return false }
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch < '0' || ch > '9' { return false }
+    }
+    true
+}
+
+pub fn is_valid_graphql_id(qid: str) -> bool {
+    let b: [u8] = qid
+    if b.is_empty() { return false }
+    for i in 0..b.len() {
+        let ch = b[i]
+        let ok = (ch >= 'A' && ch <= 'Z')
+            || (ch >= 'a' && ch <= 'z')
+            || (ch >= '0' && ch <= '9')
+            || ch == '_'
+            || ch == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_safe_http_url(url: str) -> bool {
+    let scheme_len: u64 = if url.starts_with("https://") {
+        8u64
+    } else if url.starts_with("http://") {
+        7u64
+    } else {
+        return false
+    }
+    let b: [u8] = url
+    if b.len() <= scheme_len { return false }
+    let first = b[scheme_len]
+    if first == '/' || first == '?' || first == '#' || first == ':' || first == '@' {
+        return false
+    }
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch <= 0x20u8 || ch == 0x7fu8 {
+            return false
+        }
+    }
+    true
+}
+
+fn is_allowed_image_url(url: str) -> bool {
+    if !url.starts_with("https://") { return false }
+    let b: [u8] = url
+    let n = b.len()
+    if n <= 8u64 { return false }
+    let host_end = n
+    for i in 8u64..n {
+        let ch = b[i]
+        if ch <= 0x20u8 || ch == 0x7fu8 { return false }
+        if host_end == n {
+            if ch == '@' || ch == ':' { return false }
+            if ch == '/' || ch == '?' || ch == '#' {
+                host_end = i
+            }
+        }
+    }
+    let host: view str = url[8u64..host_end]
+    std.text.eq_ignore_ascii_case(host, "pbs.twimg.com")
+        || std.text.eq_ignore_ascii_case(host, "abs.twimg.com")
+}
+
+pub fn open_url_in_browser(url: str) -> (bool, str) needs { std.sys.Process } {
+    if !is_safe_http_url(url) {
+        return (false, "Blocked unsafe URL")
+    }
+    let cmd = std.sys.command("open")
+    cmd.args.push("--")
+    cmd.args.push(url.clone())
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match res {
+        .Some(_) => (true, "Opened URL"),
+        .None => (false, "Failed to open browser"),
+    }
+}
+
+pub fn sanitize_terminal_text(s: str, allow_newline: bool) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let needs_clean = for i in 0..n {
+        let ch = b[i]
+        if (ch < 0x20u8 && !(allow_newline && ch == 0x0au8))
+            || ch == 0x7fu8
+            || ch == 0xc2u8
+            || ch == 0xd8u8
+            || ch == 0xe2u8
+            || ch == 0xefu8
+        {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_clean { return s.clone() }
+
+    let out = std.text.Builder.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let ch = b[i]
+        if ch == 0x1bu8 {
+            i += 1u64
+            if i < n {
+                let intro = b[i]
+                if intro == '[' {
+                    i += 1u64
+                    while i < n {
+                        let cb = b[i]
+                        i += 1u64
+                        if cb >= 0x40u8 && cb <= 0x7eu8 { break }
+                    }
+                } else if intro == ']' || intro == 'P' || intro == '_' || intro == '^' || intro == 'X' {
+                    i += 1u64
+                    while i < n {
+                        let ob = b[i]
+                        if ob == 0x07u8 {
+                            i += 1u64
+                            break
+                        }
+                        if ob == 0x1bu8 && i + 1u64 < n && b[i + 1u64] == '\\' {
+                            i += 2u64
+                            break
+                        }
+                        i += 1u64
+                    }
+                } else {
+                    let d = std.text.decode_char(s, i)
+                    i += d.len
+                }
+            }
+            continue
+        }
+        let d = std.text.decode_char(s, i)
+        let cp: u32 = d.c
+        i += d.len
+        let drop = (cp < 0x20u32 && !(allow_newline && cp == 0x0au32))
+            || cp == 0x7fu32
+            || (cp >= 0x80u32 && cp <= 0x9fu32)
+            || cp == 0x061cu32
+            || cp == 0x200eu32
+            || cp == 0x200fu32
+            || (cp >= 0x2028u32 && cp <= 0x202eu32)
+            || (cp >= 0x2066u32 && cp <= 0x2069u32)
+            || cp == 0xfeffu32
+        if !drop {
+            out.push_char(d.c)
+        }
+    }
+    out.finish()
+}
+
+pub fn fmt_count(n: u64) -> str {
+    if n >= 1_000_000u64 { return "${n / 1_000_000u64}.${(n / 100_000u64) % 10u64}m" }
+    if n >= 10_000u64 { return "${n / 1_000u64}k" }
+    if n >= 1_000u64 { return "${n / 1_000u64}.${(n / 100u64) % 10u64}k" }
+    "${n}"
+}
+
+pub fn idx2(i: u64) -> str {
+    let n = i + 1u64
+    if n < 10u64 { return "0${n}" }
+    "${n}"
+}
+
+pub fn clip_text_chars(s: str, max_chars: u64) -> str {
+    if max_chars == 0u64 { return "" }
+    let b: [u8] = s
+    let lo: u64 = 0u64
+    let hi: u64 = b.len()
+    while lo < hi && (b[lo] == ' ' || b[lo] == '\t' || b[lo] == '\n' || b[lo] == '\r') {
+        lo += 1u64
+    }
+    while hi > lo && (b[hi - 1u64] == ' ' || b[hi - 1u64] == '\t' || b[hi - 1u64] == '\n' || b[hi - 1u64] == '\r') {
+        hi -= 1u64
+    }
+    if lo >= hi { return "" }
+
+    let i: u64 = lo
+    let count: u64 = 0u64
+    let cut: u64 = lo
+    let truncated = false
+    while i < hi {
+        if count == max_chars {
+            cut = i
+            truncated = true
+            break
+        }
+        let d = std.text.decode_char(s, i)
+        i += d.len
+        count += 1u64
+    }
+    if !truncated {
+        return s[lo..hi].clone()
+    }
+    let out = std.text.Builder.with_capacity((cut - lo) + 3u64)
+    out.push_str_range(s, lo, cut - lo)
+    out.push_str("…")
+    out.finish()
+}
+
+fn clean_html_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.text.Builder.with_capacity(n)
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == '&' {
+            if i + 5u64 <= n && std.bytes.eq(b[i..i + 5u64], "&amp;") {
+                if i > run_start { out.push_str_range(s, run_start, i - run_start) }
+                out.push_byte('&')
+                i += 5u64
+                run_start = i
+                continue
+            }
+            if i + 4u64 <= n && std.bytes.eq(b[i..i + 4u64], "&lt;") {
+                if i > run_start { out.push_str_range(s, run_start, i - run_start) }
+                out.push_byte('<')
+                i += 4u64
+                run_start = i
+                continue
+            }
+            if i + 4u64 <= n && std.bytes.eq(b[i..i + 4u64], "&gt;") {
+                if i > run_start { out.push_str_range(s, run_start, i - run_start) }
+                out.push_byte('>')
+                i += 4u64
+                run_start = i
+                continue
+            }
+            if i + 6u64 <= n && std.bytes.eq(b[i..i + 6u64], "&quot;") {
+                if i > run_start { out.push_str_range(s, run_start, i - run_start) }
+                out.push_byte('"')
+                i += 6u64
+                run_start = i
+                continue
+            }
+            if i + 5u64 <= n && std.bytes.eq(b[i..i + 5u64], "&#39;") {
+                if i > run_start { out.push_str_range(s, run_start, i - run_start) }
+                out.push_byte('\'')
+                i += 5u64
+                run_start = i
+                continue
+            }
+            if i + 6u64 <= n && std.bytes.eq(b[i..i + 6u64], "&apos;") {
+                if i > run_start { out.push_str_range(s, run_start, i - run_start) }
+                out.push_byte('\'')
+                i += 6u64
+                run_start = i
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if run_start == 0u64 { return s.clone() }
+    if n > run_start { out.push_str_range(s, run_start, n - run_start) }
+    out.finish()
+}
+
+pub fn single_line_preview(s: str) -> str {
+    if !s.contains("\n") && !s.contains("\r") { return s.clone() }
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.text.Builder.with_capacity(n)
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let ch = b[i]
+        if ch == '\n' {
+            if i > run_start { out.push_str_range(s, run_start, i - run_start) }
+            out.push_byte(' ')
+            i += 1u64
+            run_start = i
+            continue
+        }
+        if ch == '\r' {
+            if i > run_start { out.push_str_range(s, run_start, i - run_start) }
+            i += 1u64
+            run_start = i
+            continue
+        }
+        i += 1u64
+    }
+    if n > run_start { out.push_str_range(s, run_start, n - run_start) }
+    out.finish()
+}
+
+fn opt_str_or_empty(v: std.json.Cursor) -> str fails { std.json.Bad } {
+    if v.kind()? is .Null { return "" }
+    v.as_str()?
+}
+
+fn opt_u64_or_zero(v: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    if v.kind()? is .Null { return 0u64 }
+    v.as_u64()?
+}
+
+fn parse_fx_tweet_obj(tweet: std.json.Cursor) -> Post fails { std.json.Bad } {
+    let cur = tweet
+    let id = ""
+    let text = ""
+    let created_at = ""
+    let likes: u64 = 0u64
+    let reposts: u64 = 0u64
+    let author_name = "unknown"
+    let handle = "unknown"
+    let avatar_url = ""
+    let has_author = false
+
+    while cur.next_field()? is .Some(f) {
+        if std.bytes.eq(f.key_raw, "id") {
+            id = opt_str_or_empty(f.value)?
+        } else if std.bytes.eq(f.key_raw, "text") {
+            text = opt_str_or_empty(f.value)?
+        } else if std.bytes.eq(f.key_raw, "created_at") {
+            created_at = opt_str_or_empty(f.value)?
+        } else if std.bytes.eq(f.key_raw, "likes") {
+            likes = opt_u64_or_zero(f.value)?
+        } else if std.bytes.eq(f.key_raw, "retweets") {
+            reposts = opt_u64_or_zero(f.value)?
+        } else if std.bytes.eq(f.key_raw, "author") {
+            let ac = f.value
+            if !(ac.kind()? is .Object) {
+                fail std.json.Bad { at: 0u64, field: .Some("author"), expected: "an object", found: .Other }
+            }
+            has_author = true
+            while ac.next_field()? is .Some(af) {
+                if std.bytes.eq(af.key_raw, "name") {
+                    let v = opt_str_or_empty(af.value)?
+                    if !v.is_empty() { author_name = v }
+                } else if std.bytes.eq(af.key_raw, "screen_name") {
+                    let v = opt_str_or_empty(af.value)?
+                    if !v.is_empty() { handle = v }
+                } else if std.bytes.eq(af.key_raw, "avatar_url") {
+                    avatar_url = opt_str_or_empty(af.value)?
+                }
+            }
+        }
+    }
+    if !has_author {
+        fail std.json.Bad { at: 0u64, field: .Some("author"), expected: "an object", found: .Missing }
+    }
+    build_post(RawPost {
+        id: id,
+        author_name: clean_html_entities(author_name),
+        handle: handle,
+        avatar_url: avatar_url,
+        text: clean_html_entities(text),
+        links: [],
+        media_urls: [],
+        quote_author: "",
+        quote_handle: "",
+        quote_text: "",
+        quote_avatar: "",
+        created_at: created_at,
+        likes: likes,
+        reposts: reposts,
+    })
+}
+
+priv fn parse_fx_status(bytes: [u8]) -> Post fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let tweet = root.field("tweet")?
+    parse_fx_tweet_obj(tweet)?
+}
+
+fn invalid_url_err(label: str) -> http.InvalidHeader {
+    http.InvalidHeader.BadValueByte { name: label.clone(), at: 0u64, byte: 0u8 }
+}
+
+fn build_get_request(url: str, timeout: http.ClientTimeout, max_bytes: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    http.ClientRequest.get(url)
+        .with_header("User-Agent", DEFAULT_USER_AGENT)?
+        .with_timeout(timeout)
+        .with_max_response_bytes(max_bytes)
+}
+
+priv fn fetch_fx_post(post_id: str) -> Post needs { http.Client } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    if !is_valid_post_id(post_id) { fail invalid_url_err("post_id") }
+    let url = "https://api.fxtwitter.com/2/status/${post_id}"
+    let req = build_get_request(
+        url,
+        http.ClientTimeout { connect_ms: 4_000, headers_ms: 6_000, idle_ms: 6_000, total_ms: 8_000 },
+        JSON_MAX_RESPONSE_BYTES,
+    )?
+    let resp = http.Client.execute(req)?.filter_status_ok()?
+    parse_fx_status(resp.bytes())?
+}
+
+pub fn parse_fx_conversation(bytes: [u8]) -> Vec<Post> fails { std.json.Bad } {
+    let out: Vec<Post> = []
+    let root = std.json.Cursor.new(bytes)
+    while root.next_field()? is .Some(f) {
+        if std.bytes.eq(f.key_raw, "replies") {
+            if f.value.kind()? is .Array {
+                let replies = f.value
+                while replies.next_elem()? is .Some(item) {
+                    if (try parse_fx_tweet_obj(item)) is .Ok(p) {
+                        out.push(p)
+                    }
+                }
+            }
+            return out
+        }
+    }
+    out
+}
+
+pub fn fetch_replies(post_id: str) -> Vec<Post> needs { http.Client } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    if !is_valid_post_id(post_id) { fail invalid_url_err("post_id") }
+    let url = "https://api.fxtwitter.com/2/conversation/${post_id}"
+    let req = build_get_request(
+        url,
+        http.ClientTimeout { connect_ms: 4_000, headers_ms: 6_000, idle_ms: 6_000, total_ms: 8_000 },
+        JSON_MAX_RESPONSE_BYTES,
+    )?
+    let resp = http.Client.execute(req)?.filter_status_ok()?
+    parse_fx_conversation(resp.bytes())?
+}
+
+fn extract_user_info_from_core(core_opt: Option<std.json.Cursor>) -> (str, str, str) fails { std.json.Bad } {
+    let author_name = "unknown"
+    let handle = "unknown"
+    let avatar_url = ""
+    let .Some(core) = core_opt else { return (author_name, handle, avatar_url) }
+    if !(core.kind()? is .Object) { return (author_name, handle, avatar_url) }
+
+    while core.next_field()? is .Some(cf) {
+        if !std.bytes.eq(cf.key_raw, "user_results") { continue }
+        if !(cf.value.kind()? is .Object) { continue }
+        let ur = cf.value
+        while ur.next_field()? is .Some(uf) {
+            if !std.bytes.eq(uf.key_raw, "result") { continue }
+            if !(uf.value.kind()? is .Object) { continue }
+            let u = uf.value
+            let legacy_name = "unknown"
+            let legacy_handle = "unknown"
+            let legacy_avatar = ""
+            while u.next_field()? is .Some(mf) {
+                if std.bytes.eq(mf.key_raw, "core") && (mf.value.kind()? is .Object) {
+                    let uc = mf.value
+                    while uc.next_field()? is .Some(ucf) {
+                        if std.bytes.eq(ucf.key_raw, "name") {
+                            let v = opt_str_or_empty(ucf.value)?
+                            if !v.is_empty() { author_name = v }
+                        } else if std.bytes.eq(ucf.key_raw, "screen_name") {
+                            let v = opt_str_or_empty(ucf.value)?
+                            if !v.is_empty() { handle = v }
+                        }
+                    }
+                } else if std.bytes.eq(mf.key_raw, "avatar") && (mf.value.kind()? is .Object) {
+                    let av = mf.value
+                    while av.next_field()? is .Some(avf) {
+                        if std.bytes.eq(avf.key_raw, "image_url") {
+                            let v = opt_str_or_empty(avf.value)?
+                            if !v.is_empty() { avatar_url = v }
+                        }
+                    }
+                } else if std.bytes.eq(mf.key_raw, "legacy") && (mf.value.kind()? is .Object) {
+                    let ul = mf.value
+                    while ul.next_field()? is .Some(ulf) {
+                        if std.bytes.eq(ulf.key_raw, "name") {
+                            let v = opt_str_or_empty(ulf.value)?
+                            if !v.is_empty() { legacy_name = v }
+                        } else if std.bytes.eq(ulf.key_raw, "screen_name") {
+                            let v = opt_str_or_empty(ulf.value)?
+                            if !v.is_empty() { legacy_handle = v }
+                        } else if std.bytes.eq(ulf.key_raw, "profile_image_url_https") {
+                            let v = opt_str_or_empty(ulf.value)?
+                            if !v.is_empty() { legacy_avatar = v }
+                        }
+                    }
+                }
+            }
+            if handle == "unknown" && legacy_handle != "unknown" {
+                handle = legacy_handle
+            }
+            if author_name == "unknown" && legacy_name != "unknown" {
+                author_name = legacy_name
+            }
+            if avatar_url.is_empty() && !legacy_avatar.is_empty() {
+                avatar_url = legacy_avatar
+            }
+        }
+    }
+    (clean_html_entities(author_name), handle, avatar_url)
+}
+
+fn extract_permalink_url(perm: std.json.Cursor) -> str fails { std.json.Bad } {
+    let cur = perm
+    if !(cur.kind()? is .Object) { return "" }
+    while cur.next_field()? is .Some(pf) {
+        if std.bytes.eq(pf.key_raw, "url") {
+            return opt_str_or_empty(pf.value)?
+        }
+    }
+    ""
+}
+
+fn extract_note_tweet_text(nt: std.json.Cursor) -> str fails { std.json.Bad } {
+    let cur = nt
+    if !(cur.kind()? is .Object) { return "" }
+    while cur.next_field()? is .Some(nf) {
+        if !std.bytes.eq(nf.key_raw, "note_tweet_results") { continue }
+        if !(nf.value.kind()? is .Object) { continue }
+        let ntr = nf.value
+        while ntr.next_field()? is .Some(rf) {
+            if !std.bytes.eq(rf.key_raw, "result") { continue }
+            if !(rf.value.kind()? is .Object) { continue }
+            let res = rf.value
+            while res.next_field()? is .Some(tf) {
+                if std.bytes.eq(tf.key_raw, "text") {
+                    return opt_str_or_empty(tf.value)?
+                }
+            }
+        }
+    }
+    ""
+}
+
+fn parse_entities_items(ents: std.json.Cursor, read_urls: bool) -> (Vec<(str, str, str)>, Vec<(str, str, str)>) fails { std.json.Bad } {
+    let url_items: Vec<(str, str, str)> = []
+    let media_items: Vec<(str, str, str)> = []
+    let cur = ents
+    if !(cur.kind()? is .Object) { return (url_items, media_items) }
+    while cur.next_field()? is .Some(ef) {
+        if read_urls && std.bytes.eq(ef.key_raw, "urls") {
+            let uarr = ef.value
+            if uarr.kind()? is .Array {
+                while uarr.next_elem()? is .Some(uobj) {
+                    let uc = uobj
+                    if !(uc.kind()? is .Object) { continue }
+                    let short = ""
+                    let disp = ""
+                    let exp = ""
+                    while uc.next_field()? is .Some(uf) {
+                        if std.bytes.eq(uf.key_raw, "url") {
+                            short = opt_str_or_empty(uf.value)?
+                        } else if std.bytes.eq(uf.key_raw, "display_url") {
+                            disp = opt_str_or_empty(uf.value)?
+                        } else if std.bytes.eq(uf.key_raw, "expanded_url") {
+                            exp = opt_str_or_empty(uf.value)?
+                        }
+                    }
+                    url_items.push((short, disp, exp))
+                }
+            }
+        } else if std.bytes.eq(ef.key_raw, "media") {
+            let marr = ef.value
+            if marr.kind()? is .Array {
+                while marr.next_elem()? is .Some(mobj) {
+                    let mc = mobj
+                    if !(mc.kind()? is .Object) { continue }
+                    let mshort = ""
+                    let mtype = ""
+                    let murl = ""
+                    while mc.next_field()? is .Some(mf) {
+                        if std.bytes.eq(mf.key_raw, "url") {
+                            mshort = opt_str_or_empty(mf.value)?
+                        } else if std.bytes.eq(mf.key_raw, "type") {
+                            mtype = opt_str_or_empty(mf.value)?
+                        } else if std.bytes.eq(mf.key_raw, "media_url_https") {
+                            murl = opt_str_or_empty(mf.value)?
+                        }
+                    }
+                    media_items.push((mshort, mtype, murl))
+                }
+            }
+        }
+    }
+    (url_items, media_items)
+}
+
+fn extract_quote_from_obj(qobj: std.json.Cursor) -> Option<(str, str, str, str)> fails { std.json.Bad } {
+    let qres = qobj
+    if !(qres.kind()? is .Object) { return .None }
+    let qa = "unknown"
+    let qh = "unknown"
+    let qav = ""
+    let qt = ""
+    while qres.next_field()? is .Some(rf) {
+        if std.bytes.eq(rf.key_raw, "tweet") {
+            return extract_quote_from_obj(rf.value)?
+        } else if std.bytes.eq(rf.key_raw, "core") {
+            let (a, h, av) = extract_user_info_from_core(.Some(rf.value))?
+            qa = a
+            qh = h
+            qav = av
+        } else if std.bytes.eq(rf.key_raw, "legacy") {
+            let qlc = rf.value
+            if qlc.kind()? is .Object {
+                while qlc.next_field()? is .Some(lf) {
+                    if std.bytes.eq(lf.key_raw, "full_text") {
+                        qt = opt_str_or_empty(lf.value)?
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if qt.is_empty() { return .None }
+    .Some((qa, qh, clean_html_entities(qt), qav))
+}
+
+fn extract_quote_result(qsr: std.json.Cursor) -> (str, str, str, str) fails { std.json.Bad } {
+    let cur = qsr
+    if !(cur.kind()? is .Object) { return ("", "", "", "") }
+    while cur.next_field()? is .Some(qf) {
+        if !std.bytes.eq(qf.key_raw, "result") { continue }
+        if extract_quote_from_obj(qf.value)? is .Some(qinfo) {
+            return qinfo
+        }
+    }
+    ("", "", "", "")
+}
+
+fn extract_tweet_result(raw_res: std.json.Cursor) -> Option<Post> fails { std.json.Bad } {
+    let cur = raw_res
+    if !(cur.kind()? is .Object) { return .None }
+    let has_legacy = false
+    let author_name = "unknown"
+    let handle = "unknown"
+    let avatar_url = ""
+    let id = ""
+    let text = ""
+    let long_text = ""
+    let created_at = ""
+    let likes: u64 = 0u64
+    let reposts: u64 = 0u64
+    let quote_short = ""
+    let legacy_quote_short = ""
+    let quote_author = ""
+    let quote_handle = ""
+    let quote_text = ""
+    let quote_avatar = ""
+    let url_items: Vec<(str, str, str)> = []
+    let ents_media: Vec<(str, str, str)> = []
+    let ext_media: Vec<(str, str, str)> = []
+
+    while cur.next_field()? is .Some(f) {
+        if std.bytes.eq(f.key_raw, "tweet") {
+            return extract_tweet_result(f.value)?
+        } else if std.bytes.eq(f.key_raw, "core") {
+            let (a, h, av) = extract_user_info_from_core(.Some(f.value))?
+            author_name = a
+            handle = h
+            avatar_url = av
+        } else if std.bytes.eq(f.key_raw, "quoted_status_permalink") {
+            quote_short = extract_permalink_url(f.value)?
+        } else if std.bytes.eq(f.key_raw, "quoted_status_result") {
+            let (qa, qh, qt, qav) = extract_quote_result(f.value)?
+            quote_author = qa
+            quote_handle = qh
+            quote_text = qt
+            quote_avatar = qav
+        } else if std.bytes.eq(f.key_raw, "note_tweet") {
+            long_text = extract_note_tweet_text(f.value)?
+        } else if std.bytes.eq(f.key_raw, "legacy") {
+            let legacy = f.value
+            if legacy.kind()? is .Object {
+                has_legacy = true
+                while legacy.next_field()? is .Some(lf) {
+                    if std.bytes.eq(lf.key_raw, "id_str") {
+                        id = opt_str_or_empty(lf.value)?
+                    } else if std.bytes.eq(lf.key_raw, "full_text") {
+                        text = opt_str_or_empty(lf.value)?
+                    } else if std.bytes.eq(lf.key_raw, "created_at") {
+                        created_at = opt_str_or_empty(lf.value)?
+                    } else if std.bytes.eq(lf.key_raw, "favorite_count") {
+                        likes = opt_u64_or_zero(lf.value)?
+                    } else if std.bytes.eq(lf.key_raw, "retweet_count") {
+                        reposts = opt_u64_or_zero(lf.value)?
+                    } else if std.bytes.eq(lf.key_raw, "quoted_status_permalink") {
+                        legacy_quote_short = extract_permalink_url(lf.value)?
+                    } else if std.bytes.eq(lf.key_raw, "entities") {
+                        let (ui, mi) = parse_entities_items(lf.value, true)?
+                        url_items = ui
+                        ents_media = mi
+                    } else if std.bytes.eq(lf.key_raw, "extended_entities") {
+                        let (_, mi) = parse_entities_items(lf.value, false)?
+                        ext_media = mi
+                    }
+                }
+            }
+        }
+    }
+    if !has_legacy { return .None }
+    if !long_text.is_empty() { text = long_text }
+    let eff_quote_short = if !quote_short.is_empty() { quote_short } else { legacy_quote_short }
+
+    let links: Vec<str> = []
+    let link_seen = Set.new<str>()
+    let link_shorts = Set.new<str>()
+    for i in 0..url_items.len() {
+        let short = url_items[i].0
+        let disp = url_items[i].1
+        let exp = url_items[i].2
+        if !eff_quote_short.is_empty() && short == eff_quote_short {
+            if text.contains(short) {
+                text = text.replace(short, "")
+            }
+            continue
+        }
+        if !short.is_empty() {
+            let _ = link_shorts.insert(short.clone())
+        }
+        if !short.is_empty() && !disp.is_empty() && text.contains(short) {
+            text = text.replace(short, disp)
+        }
+        let target = if !exp.is_empty() { exp.clone() } else { short.clone() }
+        if !target.is_empty() && !link_seen.contains(target) {
+            let _ = link_seen.insert(target.clone())
+            links.push(target)
+        }
+    }
+
+    let media_urls: Vec<str> = []
+    let media_seen = Set.new<str>()
+    let chosen_media = if !ext_media.is_empty() { ext_media } else { ents_media }
+    for i in 0..chosen_media.len() {
+        let mshort = chosen_media[i].0
+        let mtype = chosen_media[i].1
+        let murl = chosen_media[i].2
+        if !mshort.is_empty() && !link_shorts.contains(mshort) && text.contains(mshort) {
+            text = text.replace(mshort, "")
+        }
+        let type_ok = mtype.is_empty() || mtype == "photo" || mtype == "video" || mtype == "animated_gif"
+        if !murl.is_empty() && type_ok && !media_seen.contains(murl) {
+            let _ = media_seen.insert(murl.clone())
+            media_urls.push(murl.clone())
+        }
+    }
+
+    let final_text = clean_html_entities(text.trim())
+    if final_text.is_empty() && media_urls.is_empty() && quote_text.is_empty() {
+        return .None
+    }
+
+    .Some(build_post(RawPost {
+        id: id,
+        author_name: author_name,
+        handle: handle,
+        avatar_url: avatar_url,
+        text: final_text,
+        links: links,
+        media_urls: media_urls,
+        quote_author: quote_author,
+        quote_handle: quote_handle,
+        quote_text: quote_text,
+        quote_avatar: quote_avatar,
+        created_at: created_at,
+        likes: likes,
+        reposts: reposts,
+    }))
+}
+
+pub struct TimelinePage {
+    pub posts: Vec<Post>,
+    pub bottom_cursor: str,
+}
+
+fn find_field_once(obj: std.json.Cursor, name: str) -> Option<std.json.Cursor> from { obj } fails { std.json.Bad } {
+    if !(obj.kind()? is .Object) { return .None }
+    obj.get_field(name)?
+}
+
+pub fn parse_home_timeline_page(bytes: [u8]) -> TimelinePage fails { std.json.Bad } {
+    let posts: Vec<Post> = []
+    let seen_ids = Set.new<str>()
+    let bottom_cursor = ""
+    let root = std.json.Cursor.new(bytes)
+    let .Some(data) = find_field_once(root, "data")? else { return TimelinePage { posts: posts, bottom_cursor: bottom_cursor } }
+    let .Some(home) = find_field_once(data, "home")? else { return TimelinePage { posts: posts, bottom_cursor: bottom_cursor } }
+    let .Some(tl) = find_field_once(home, "home_timeline_urt")? else { return TimelinePage { posts: posts, bottom_cursor: bottom_cursor } }
+    let .Some(instrs) = find_field_once(tl, "instructions")? else { return TimelinePage { posts: posts, bottom_cursor: bottom_cursor } }
+    if !(instrs.kind()? is .Array) { return TimelinePage { posts: posts, bottom_cursor: bottom_cursor } }
+
+    while instrs.next_elem()? is .Some(instr) {
+        let .Some(entries) = find_field_once(instr, "entries")? else { continue }
+        if !(entries.kind()? is .Array) { continue }
+        while entries.next_elem()? is .Some(entry) {
+            let .Some(content) = find_field_once(entry, "content")? else { continue }
+            if !(content.kind()? is .Object) { continue }
+            let cursor_type = ""
+            let cursor_val = ""
+            let post_opt: Option<Post> = .None
+            while content.next_field()? is .Some(cf) {
+                if std.bytes.eq(cf.key_raw, "cursorType") {
+                    cursor_type = opt_str_or_empty(cf.value)?
+                } else if std.bytes.eq(cf.key_raw, "value") {
+                    cursor_val = opt_str_or_empty(cf.value)?
+                } else if std.bytes.eq(cf.key_raw, "itemContent") {
+                    if find_field_once(cf.value, "tweet_results")? is .Some(tr) {
+                        if find_field_once(tr, "result")? is .Some(res) {
+                            post_opt = extract_tweet_result(res)?
+                        }
+                    }
+                }
+            }
+            if cursor_type == "Bottom" && !cursor_val.is_empty() {
+                bottom_cursor = cursor_val
+            }
+            if post_opt is .Some(post) {
+                if post.id.is_empty() || !seen_ids.contains(post.id) {
+                    if !post.id.is_empty() {
+                        let _ = seen_ids.insert(post.id.clone())
+                    }
+                    posts.push(move post)
+                }
+            }
+        }
+    }
+    TimelinePage { posts: posts, bottom_cursor: bottom_cursor }
+}
+
+priv fn parse_home_timeline(bytes: [u8]) -> Vec<Post> fails { std.json.Bad } {
+    parse_home_timeline_page(bytes)?.posts
+}
+
+fn cmp_post_id_desc(a: Post, b: Post) -> std.Ordering {
+    if a.id_num != 0u64 && b.id_num != 0u64 {
+        if a.id_num > b.id_num { return .Less }
+        if a.id_num < b.id_num { return .Greater }
+        return .Equal
+    }
+    if a.id_num != 0u64 { return .Less }
+    if b.id_num != 0u64 { return .Greater }
+    if a.id.len() != b.id.len() {
+        return if a.id.len() > b.id.len() { .Less } else { .Greater }
+    }
+    if a.id > b.id { return .Less }
+    if a.id < b.id { return .Greater }
+    .Equal
+}
+
+pub fn sort_posts_latest(mut posts: Vec<Post>) {
+    posts.sort_by { a, b => cmp_post_id_desc(a, b) }
+}
+
+pub fn sort_posts_popular(mut posts: Vec<Post>) {
+    posts.sort_by { a, b =>
+        if a.likes > b.likes {
+            .Less
+        } else if a.likes < b.likes {
+            .Greater
+        } else {
+            cmp_post_id_desc(a, b)
+        }
+    }
+}
+
+fn build_x_graphql_request(
+    auth: XAuth,
+    qid: str,
+    op: str,
+    payload: str,
+    timeout: http.ClientTimeout,
+) -> http.ClientRequest fails { http.InvalidHeader } {
+    if !is_valid_graphql_id(qid) { fail invalid_url_err("queryId") }
+    let url = "https://x.com/i/api/graphql/${qid}/${op}"
+    let cookie = "auth_token=${auth.auth_token}; ct0=${auth.ct0}"
+    http.ClientRequest.post(url)
+        .with_bearer(auth.effective_bearer())?
+        .with_header("Cookie", cookie)?
+        .with_header("x-csrf-token", auth.ct0)?
+        .with_header("x-twitter-auth-type", "OAuth2Session")?
+        .with_header("x-twitter-active-user", "yes")?
+        .with_header("User-Agent", DEFAULT_USER_AGENT)?
+        .with_json_body(payload)
+        .with_timeout(timeout)
+        .with_max_response_bytes(JSON_MAX_RESPONSE_BYTES)
+}
+
+fn finish_json_bytes(move b: std.bytes.Bytes) -> str {
+    let out: Option<str> = try std.bytes.Bytes.into_str(move b)
+    out ?? ""
+}
+
+fn build_home_payload(count: u64, cursor: str, qid: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(HOME_FEATURES_JSON.len() + cursor.len() + qid.len() + 160u64)
+    b.push_str("{\"variables\":{\"count\":")
+    b.push_u64(count)
+    if !cursor.is_empty() {
+        b.push_str(",\"cursor\":")
+        std.json.push_str(mut b, cursor)
+    }
+    b.push_str(",\"includePromotedContent\":false,\"latestControlAvailable\":true,\"requestContext\":\"launch\"},\"features\":")
+    b.push_str(HOME_FEATURES_JSON)
+    b.push_str(",\"queryId\":")
+    std.json.push_str(mut b, qid)
+    b.push_str("}")
+    finish_json_bytes(move b)
+}
+
+fn build_home_request(auth: XAuth, count: u64, cursor: str, use_latest: bool) -> http.ClientRequest fails { http.InvalidHeader } {
+    let qid = if use_latest { auth.effective_latest_graphql_id() } else { auth.effective_graphql_id() }
+    let op = if use_latest { "HomeLatestTimeline" } else { "HomeTimeline" }
+    let payload = build_home_payload(count, cursor, qid)
+    build_x_graphql_request(
+        auth,
+        qid,
+        op,
+        payload,
+        http.ClientTimeout { connect_ms: 4_000, headers_ms: 8_000, idle_ms: 8_000, total_ms: 10_000 },
+    )?
+}
+
+pub fn fetch_home_timeline_page(auth: XAuth, count: u64, cursor: str, use_latest: bool) -> TimelinePage needs { http.Client } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let req = build_home_request(auth, count, cursor, use_latest)?
+    let resp = http.Client.execute(req)?.filter_status_ok()?
+    parse_home_timeline_page(resp.bytes())?
+}
+
+pub fn fetch_home_timeline(auth: XAuth, count: u64) -> Vec<Post> needs { http.Client } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    fetch_home_timeline_page(auth, count, "", false)?.posts
+}
+
+fn safe_client_error_label(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => match kind {
+            .InvalidUrl { .. } => "invalid URL",
+            .InvalidHeader { .. } => "invalid header",
+            .Insecure => "insecure URL blocked",
+            .Downgrade { .. } => "HTTPS downgrade blocked",
+            .BadRedirect { .. } => "bad redirect",
+            .TooManyRedirects { .. } => "too many redirects",
+            .Connect { .. } => "connect error",
+            .Dns { .. } => "DNS error",
+            .Tls { .. } => "TLS error",
+            .Timeout { .. } => "timeout",
+            .Cancelled => "cancelled",
+            .Transport { .. } => "transport error",
+            .BodyRead { .. } => "body read error",
+        }
+        .Response { status, kind, .. } => match kind {
+            .Status => "HTTP ${status}",
+            .BodyTooLarge { .. } => "response too large",
+            .Decode { .. } => "decode error",
+            .Malformed { .. } => "malformed response",
+        }
+    }
+}
+
+pub fn fetch_home_timeline_debug(auth: XAuth, count: u64) -> str needs { http.Client } {
+    let req_opt: Option<http.ClientRequest> = try build_home_request(auth, count, "", false)
+    let .Some(req) = req_opt else { return "header/request build error" }
+
+    let resp_res = try http.Client.execute(req)
+    match resp_res {
+        .Ok(resp) => {
+            let body = resp.text() ?? ""
+            let preview = if body.len() > 240 { body[0..body.floor_char_boundary(240)].clone() } else { body }
+            "HTTP ${resp.status}: ${sanitize_terminal_text(preview, false)}"
+        }
+        .Err(e) => "ClientError: ${safe_client_error_label(e)}"
+    }
+}
+
+fn fetch_image_checked(url: str, timeout: http.ClientTimeout, max_bytes: u64, caps: image.Caps) -> image.Image needs { http.Client } fails { http.ClientError, http.InvalidHeader, image.Error } {
+    if !is_allowed_image_url(url) { fail invalid_url_err("image_url") }
+    let req = build_get_request(url, timeout, max_bytes)?
+    let resp = http.Client.execute(req)?.filter_status_ok()?
+    image.decode(resp.bytes(), caps)?
+}
+
+pub fn fetch_avatar_image(url: str) -> image.Image needs { http.Client } fails { http.ClientError, http.InvalidHeader, image.Error } {
+    fetch_image_checked(
+        url,
+        http.ClientTimeout { connect_ms: 3_000, headers_ms: 5_000, idle_ms: 5_000, total_ms: 6_000 },
+        AVATAR_MAX_RESPONSE_BYTES,
+        image.Caps { max_pixels: 1_048_576u64, max_chunks: 512u64 },
+    )?
+}
+
+pub fn fetch_media_image(url: str) -> image.Image needs { http.Client } fails { http.ClientError, http.InvalidHeader, image.Error } {
+    fetch_image_checked(
+        url,
+        http.ClientTimeout { connect_ms: 4_000, headers_ms: 8_000, idle_ms: 8_000, total_ms: 12_000 },
+        MEDIA_MAX_RESPONSE_BYTES,
+        image.Caps { max_pixels: 8_388_608u64, max_chunks: 1024u64 },
+    )?
+}
+
+pub fn format_created_at(raw: str) -> str {
+    // Input from X: "Fri Dec 25 00:09:45 +0000 2026" -> "Fri Dec 25 · 00:09:45"
+    let b: [u8] = raw
+    let n = b.len()
+    let sp1 = n
+    let sp2 = n
+    let sp3 = n
+    let sp4 = n
+    for i in 0..n {
+        if b[i] == ' ' {
+            if sp1 == n {
+                sp1 = i
+            } else if sp2 == n {
+                sp2 = i
+            } else if sp3 == n {
+                sp3 = i
+            } else {
+                sp4 = i
+                break
+            }
+        }
+    }
+    if sp3 == n { return raw.clone() }
+    let t_start = sp3 + 1u64
+    let t_len = if sp4 > t_start { sp4 - t_start } else { 0u64 }
+    let out = std.text.Builder.with_capacity(sp3 + 4u64 + t_len)
+    out.push_str_range(raw, 0u64, sp3)
+    out.push_str(" · ")
+    if t_len > 0u64 {
+        out.push_str_range(raw, t_start, t_len)
+    }
+    out.finish()
+}
+
+pub fn snowflake_secs(id: str) -> Option<u64> {
+    let parsed: Option<u64> = try std.num.parse_u64(id)
+    let .Some(id_u) = parsed else { return .None }
+    snowflake_secs_u64(id_u)
+}
+
+pub fn format_ago_from_sec(post_sec: Option<u64>, now_sec: u64) -> str {
+    let .Some(sec) = post_sec else { return "" }
+    let diff = if now_sec > sec { now_sec - sec } else { 0u64 }
+    if diff < 60u64 { return "${diff}s ago" }
+    if diff < 3600u64 { return "${diff / 60u64}m ago" }
+    if diff < 86400u64 {
+        let h = diff / 3600u64
+        let m = (diff % 3600u64) / 60u64
+        return "${h}h ${m}m ago"
+    }
+    let d = diff / 86400u64
+    let h = (diff % 86400u64) / 3600u64
+    "${d}d ${h}h ago"
+}
+
+pub fn format_ago(id: str, now_sec: u64) -> str {
+    format_ago_from_sec(snowflake_secs(id), now_sec)
+}
+
+fn extract_graphql_error_msg(bytes: [u8]) -> Option<str> {
+    if bytes.is_empty() { return .None }
+    let root = std.json.Cursor.new(bytes)
+    try {
+        let .Some(errs) = find_field_once(root, "errors")? else { return .None }
+        if !(errs.kind()? is .Array) { return .None }
+        let .Some(first) = errs.next_elem()? else { return .None }
+        if first.kind()? is .Object {
+            while first.next_field()? is .Some(ef) {
+                if std.bytes.eq(ef.key_raw, "message") {
+                    let msg = opt_str_or_empty(ef.value)?
+                    if !msg.is_empty() {
+                        return .Some(clip_text_chars(sanitize_terminal_text(msg, false), 120u64))
+                    }
+                }
+            }
+        }
+        Option<str>.Some("GraphQL error")
+    } catch {
+        std.json.Bad { .. } => Option<str>.None,
+    }
+}
+
+fn post_x_graphql(auth: XAuth, qid: str, op: str, payload: str) -> (bool, str) needs { http.Client } {
+    let req_opt: Option<http.ClientRequest> = try build_x_graphql_request(
+        auth,
+        qid,
+        op,
+        payload,
+        http.ClientTimeout { connect_ms: 4_000, headers_ms: 6_000, idle_ms: 6_000, total_ms: 8_000 },
+    )
+    let .Some(req) = req_opt else { return (false, "Invalid request or query ID") }
+    let resp_res = try http.Client.execute(req)
+    match resp_res {
+        .Ok(resp) => {
+            if resp.is_ok() {
+                if extract_graphql_error_msg(resp.bytes()) is .Some(emsg) {
+                    (false, "${op}: ${emsg}")
+                } else {
+                    (true, "ok")
+                }
+            } else {
+                if extract_graphql_error_msg(resp.bytes()) is .Some(emsg) {
+                    (false, "${op} HTTP ${resp.status}: ${emsg}")
+                } else {
+                    (false, "${op} HTTP ${resp.status}")
+                }
+            }
+        }
+        .Err(e) => (false, "${op}: ${safe_client_error_label(e)}")
+    }
+}
+
+fn build_like_payload(post_id: str, qid: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(post_id.len() + qid.len() + 64u64)
+    b.push_str("{\"variables\":{\"tweet_id\":")
+    std.json.push_str(mut b, post_id)
+    b.push_str("},\"queryId\":")
+    std.json.push_str(mut b, qid)
+    b.push_str("}")
+    finish_json_bytes(move b)
+}
+
+fn build_repost_payload(post_id: str, qid: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(post_id.len() + qid.len() + 80u64)
+    b.push_str("{\"variables\":{\"tweet_id\":")
+    std.json.push_str(mut b, post_id)
+    b.push_str(",\"dark_request\":false},\"queryId\":")
+    std.json.push_str(mut b, qid)
+    b.push_str("}")
+    finish_json_bytes(move b)
+}
+
+fn build_reply_payload(post_id: str, text: str, qid: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(REPLY_FEATURES_JSON.len() + post_id.len() + text.len() + qid.len() + 220u64)
+    b.push_str("{\"variables\":{\"tweet_text\":")
+    std.json.push_str(mut b, text)
+    b.push_str(",\"reply\":{\"in_reply_to_tweet_id\":")
+    std.json.push_str(mut b, post_id)
+    b.push_str(",\"exclude_reply_user_ids\":[]},\"dark_request\":false,\"media\":{\"media_entities\":[],\"possibly_sensitive\":false},\"semantic_annotation_ids\":[]},\"features\":")
+    b.push_str(REPLY_FEATURES_JSON)
+    b.push_str(",\"queryId\":")
+    std.json.push_str(mut b, qid)
+    b.push_str("}")
+    finish_json_bytes(move b)
+}
+
+pub fn like_post(auth: XAuth, post_id: str) -> (bool, str) needs { http.Client } {
+    if !is_valid_post_id(post_id) { return (false, "Invalid post ID") }
+    let qid = auth.effective_like_graphql_id()
+    let payload = build_like_payload(post_id, qid)
+    post_x_graphql(auth, qid, "FavoriteTweet", payload)
+}
+
+pub fn repost_post(auth: XAuth, post_id: str) -> (bool, str) needs { http.Client } {
+    if !is_valid_post_id(post_id) { return (false, "Invalid post ID") }
+    let qid = auth.effective_repost_graphql_id()
+    let payload = build_repost_payload(post_id, qid)
+    post_x_graphql(auth, qid, "CreateRetweet", payload)
+}
+
+pub fn reply_to_post(auth: XAuth, post_id: str, text: str) -> (bool, str) needs { http.Client } {
+    if !is_valid_post_id(post_id) { return (false, "Invalid post ID") }
+    let qid = auth.effective_reply_graphql_id()
+    let payload = build_reply_payload(post_id, text, qid)
+    post_x_graphql(auth, qid, "CreateTweet", payload)
+}
+
+// ---------- tests ----------
+
+test "formats created_at, relative time, counts, idx2, and char clipping" {
+    assert format_created_at("Fri Dec 25 00:09:45 +0000 2026") == "Fri Dec 25 · 00:09:45"
+    assert format_created_at("2026-12-25") == "2026-12-25"
+    assert format_created_at("a b") == "a b"
+    let post_id = "2136253026059063469"
+    let .Some(t) = snowflake_secs(post_id) else { assert false }
+    assert format_ago(post_id, t + 45u64) == "45s ago"
+    assert format_ago(post_id, t + 125u64) == "2m ago"
+    assert format_ago(post_id, t + 3660u64) == "1h 1m ago"
+    assert format_ago(post_id, t + 90000u64) == "1d 1h ago"
+    assert format_ago(post_id, t - 10u64) == "0s ago"
+    assert format_ago("123", t) == ""
+    assert format_ago_from_sec(.None, t) == ""
+    assert format_ago_from_sec(.Some(t), t + 12u64) == "12s ago"
+    assert fmt_count(42u64) == "42"
+    assert fmt_count(1_250u64) == "1.2k"
+    assert fmt_count(12_300u64) == "12k"
+    assert fmt_count(2_400_000u64) == "2.4m"
+    assert idx2(0u64) == "01"
+    assert idx2(9u64) == "10"
+    assert clip_text_chars("  hello world  ", 5u64) == "hello…"
+    assert clip_text_chars("αβγδε", 3u64) == "αβγ…"
+    assert clip_text_chars("αβγ", 3u64) == "αβγ"
+}
+
+test "sorts posts numerically and falls back safely" {
+    let ps: Vec<Post> = [
+        build_post(RawPost { id: "100", author_name: "A", handle: "a", avatar_url: "", text: "x", links: [], media_urls: [], quote_author: "", quote_handle: "", quote_text: "", quote_avatar: "", created_at: "", likes: 5, reposts: 0 }),
+        build_post(RawPost { id: "200", author_name: "B", handle: "b", avatar_url: "", text: "y", links: [], media_urls: [], quote_author: "", quote_handle: "", quote_text: "", quote_avatar: "", created_at: "", likes: 50, reposts: 0 }),
+        build_post(RawPost { id: "0009", author_name: "C", handle: "c", avatar_url: "", text: "z", links: [], media_urls: [], quote_author: "", quote_handle: "", quote_text: "", quote_avatar: "", created_at: "", likes: 50, reposts: 0 }),
+        build_post(RawPost { id: "1000", author_name: "D", handle: "d", avatar_url: "", text: "w", links: [], media_urls: [], quote_author: "", quote_handle: "", quote_text: "", quote_avatar: "", created_at: "", likes: 5, reposts: 0 }),
+        build_post(RawPost { id: "notnum", author_name: "E", handle: "e", avatar_url: "", text: "v", links: [], media_urls: [], quote_author: "", quote_handle: "", quote_text: "", quote_avatar: "", created_at: "", likes: 5, reposts: 0 }),
+    ]
+    sort_posts_latest(mut ps)
+    assert ps[0].handle == "d"
+    assert ps[1].handle == "b"
+    assert ps[2].handle == "a"
+    assert ps[3].handle == "c"
+    assert ps[4].handle == "e"
+    sort_posts_popular(mut ps)
+    assert ps[0].handle == "b"
+    assert ps[1].handle == "c"
+    assert ps[2].handle == "d"
+}
+
+test "cleans HTML entities single-pass, previews lines, and sanitizes terminal text" {
+    assert clean_html_entities("a &amp; b &lt;c&gt; &quot;d&quot; &#39;e&#39; &apos;f&apos;") == "a & b <c> \"d\" 'e' 'f'"
+    assert clean_html_entities("&amp;lt;script&amp;gt;") == "&lt;script&gt;"
+    assert clean_html_entities("plain & unknown") == "plain & unknown"
+    assert single_line_preview("line1\r\nline2\nline3") == "line1 line2 line3"
+    assert single_line_preview("&amp;lt;") == "&amp;lt;"
+    assert sanitize_terminal_text("clean text", false) == "clean text"
+    assert sanitize_terminal_text("hi\x1b[31mred\x1b[0m\r\n\u{202e}evil", false) == "hiredevil"
+    assert sanitize_terminal_text("a\nb\x1b]0;title\x07c", true) == "a\nbc"
+}
+
+test "validates IDs, URLs, and JSON payloads safely" {
+    assert is_valid_post_id("1234567890")
+    assert !is_valid_post_id("")
+    assert !is_valid_post_id("123/../4")
+    assert is_valid_graphql_id("gAjp1FPX2H4BOg7InW6LUA")
+    assert is_valid_graphql_id("abc_123-XYZ")
+    assert !is_valid_graphql_id("")
+    assert !is_valid_graphql_id("a/b?c=1")
+    assert is_safe_http_url("https://x.com/test")
+    assert is_safe_http_url("http://example.com")
+    assert !is_safe_http_url("file:///etc/passwd")
+    assert !is_safe_http_url("https://x.com/a b")
+    assert !is_safe_http_url("https://x.com/\nfoo")
+    assert is_allowed_image_url("https://pbs.twimg.com/media/abc.jpg")
+    assert is_allowed_image_url("https://ABS.TWIMG.COM/a.png")
+    assert !is_allowed_image_url("http://pbs.twimg.com/media/abc.jpg")
+    assert !is_allowed_image_url("https://pbs.twimg.com.evil.test/a.png")
+    assert !is_allowed_image_url("https://evil.test@pbs.twimg.com/a.png")
+    assert !is_allowed_image_url("https://pbs.twimg.com:8443/a.png")
+
+    let home_json = build_home_payload(20u64, "cur\"with\\slash\n", "qid\"bad")
+    let hc = std.json.Cursor.new(std.bytes.of_str(home_json).view_of())
+    let vars = hc.field("variables")?
+    assert vars.str_or("cursor", "")? == "cur\"with\\slash\n"
+    assert hc.str_or("queryId", "")? == "qid\"bad"
+
+    let rep_json = build_reply_payload("123\"4", "hi \"q\"\nλ", "qid\\1")
+    let rc = std.json.Cursor.new(std.bytes.of_str(rep_json).view_of())
+    let rv = rc.field("variables")?
+    assert rv.str_or("tweet_text", "")? == "hi \"q\"\nλ"
+    assert rv.field("reply")?.str_or("in_reply_to_tweet_id", "")? == "123\"4"
+    assert rc.str_or("queryId", "")? == "qid\\1"
+}
+
+test "parses fxtwitter status response" {
+    let sample = r#"{
+        "code": 200,
+        "tweet": {
+            "id": "123456",
+            "text": "hello blood xterm",
+            "created_at": "Thu Dec 25 00:00:00 +0000 2026",
+            "likes": 42,
+            "retweets": 7,
+            "author": { "name": "Zeb", "screen_name": "zebassembly" }
+        }
+    }"#
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/2/status/123456", 200, sample)
+        let post = fetch_fx_post("123456")?
+        assert post.handle == "zebassembly"
+        assert post.likes == 42
+        assert post.text == "hello blood xterm"
+        assert post.id_num == 123456u64
+        assert post.created_at_short == "Thu Dec 25 · 00:00:00"
+    }
+}
+
+test "parses fxtwitter conversation replies" {
+    let sample = r#"{
+        "code": 200,
+        "replies": [
+            {
+                "id": "555",
+                "text": "nice &amp; fast &quot;ok&quot;",
+                "created_at": "2026-12-25",
+                "likes": 3,
+                "retweets": 1,
+                "author": { "name": "Dev", "screen_name": "dev1" }
+            }
+        ]
+    }"#
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/2/conversation/123", 200, sample)
+        let reps = fetch_replies("123")?
+        assert reps.len() == 1
+        assert reps[0].handle == "dev1"
+        assert reps[0].text == "nice & fast \"ok\""
+    }
+}
+
+test "parses home timeline pagination, dedup, quote, media, note_tweet, and core user" {
+    let sample = r#"{
+        "data": {
+            "home": {
+                "home_timeline_urt": {
+                    "instructions": [{
+                        "type": "TimelineAddEntries",
+                        "entries": [
+                            {
+                                "content": {
+                                    "itemContent": {
+                                        "tweet_results": {
+                                            "result": {
+                                                "tweet": {
+                                                    "core": {
+                                                        "user_results": {
+                                                            "result": {
+                                                                "core": { "name": "Blood &amp; Co", "screen_name": "blood_lang" },
+                                                                "avatar": { "image_url": "https://pbs.twimg.com/profile_images/1.jpg" }
+                                                            }
+                                                        }
+                                                    },
+                                                    "note_tweet": {
+                                                        "note_tweet_results": {
+                                                            "result": { "text": "long note https://t.co/link https://t.co/qt https://t.co/pic" }
+                                                        }
+                                                    },
+                                                    "quoted_status_permalink": { "url": "https://t.co/qt" },
+                                                    "quoted_status_result": {
+                                                        "result": {
+                                                            "core": {
+                                                                "user_results": {
+                                                                    "result": {
+                                                                        "core": { "screen_name": "qdev" },
+                                                                        "legacy": { "name": "Quoted", "screen_name": "qold", "profile_image_url_https": "https://pbs.twimg.com/q.jpg" }
+                                                                    }
+                                                                }
+                                                            },
+                                                            "legacy": { "full_text": "original &lt;quote&gt;", "favorite_count": 7, "lang": "en" }
+                                                        }
+                                                    },
+                                                    "legacy": {
+                                                        "id_str": "999",
+                                                        "full_text": "truncated",
+                                                        "created_at": "Fri Dec 25 00:09:45 +0000 2026",
+                                                        "favorite_count": 100,
+                                                        "retweet_count": 20,
+                                                        "entities": {
+                                                            "urls": [
+                                                                { "url": "https://t.co/link", "display_url": "example.com/x", "expanded_url": "https://example.com/x" },
+                                                                { "url": "https://t.co/qt", "display_url": "x.com/q", "expanded_url": "https://x.com/q" }
+                                                            ]
+                                                        },
+                                                        "extended_entities": {
+                                                            "media": [
+                                                                { "url": "https://t.co/pic", "type": "photo", "media_url_https": "https://pbs.twimg.com/media/1.jpg" },
+                                                                { "url": "https://t.co/pic", "type": "photo", "media_url_https": "https://pbs.twimg.com/media/1.jpg" },
+                                                                { "url": "https://t.co/vid", "type": "video", "media_url_https": "https://pbs.twimg.com/media/vid_thumb.jpg" }
+                                                            ]
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            {
+                                "content": {
+                                    "itemContent": {
+                                        "tweet_results": {
+                                            "result": {
+                                                "core": { "user_results": { "result": { "legacy": { "name": "Dup", "screen_name": "dup" } } } },
+                                                "legacy": { "id_str": "999", "full_text": "duplicate", "created_at": "", "favorite_count": 1, "retweet_count": 0 }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            {
+                                "content": {
+                                    "itemContent": {
+                                        "tweet_results": {
+                                            "result": {
+                                                "core": { "user_results": { "result": { "legacy": { "name": "ImgOnly", "screen_name": "img" } } } },
+                                                "legacy": {
+                                                    "id_str": "1000",
+                                                    "full_text": "https://t.co/only",
+                                                    "created_at": "",
+                                                    "favorite_count": 2,
+                                                    "retweet_count": 0,
+                                                    "extended_entities": {
+                                                        "media": [{ "url": "https://t.co/only", "type": "photo", "media_url_https": "https://pbs.twimg.com/media/only.jpg" }]
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            {
+                                "content": {
+                                    "cursorType": "Bottom",
+                                    "value": "CURSOR_NEXT_123"
+                                }
+                            }
+                        ]
+                    }]
+                }
+            }
+        }
+    }"#
+    let page = parse_home_timeline_page(std.bytes.of_str(sample).view_of())?
+    assert page.bottom_cursor == "CURSOR_NEXT_123"
+    assert page.posts.len() == 2
+    let p0 = page.posts[0]
+    assert p0.handle == "blood_lang"
+    assert p0.author_name == "Blood & Co"
+    assert p0.avatar_url == "https://pbs.twimg.com/profile_images/1.jpg"
+    assert p0.text == "long note example.com/x"
+    assert p0.links.len() == 1
+    assert p0.links[0] == "https://example.com/x"
+    assert p0.media_urls.len() == 2
+    assert p0.quote_author == "Quoted"
+    assert p0.quote_handle == "qdev"
+    assert p0.quote_text == "original <quote>"
+    assert p0.created_at_short == "Fri Dec 25 · 00:09:45"
+    assert page.posts[1].handle == "img"
+    assert page.posts[1].text == ""
+    assert page.posts[1].media_urls.len() == 1
+
+    let legacy_posts = parse_home_timeline(std.bytes.of_str(sample).view_of())?
+    assert legacy_posts.len() == 2
+
+    let bad_author = r#"{"tweet":{"id":"1","text":"hi","author":null}}"#
+    assert (try parse_fx_status(std.bytes.of_str(bad_author).view_of())) is .Err(_)
+}
+
+test "detects GraphQL HTTP 200 errors and rejects bad mutation IDs" {
+    let auth = XAuth { auth_token: "tok123", ct0: "ct0123" }
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/i/api/graphql/${DEFAULT_LIKE_GRAPHQL_ID}/FavoriteTweet", 200, r#"{"errors":[{"message":"Already favorited"}]}"#)
+        let (ok, msg) = like_post(auth, "12345")
+        assert !ok
+        assert msg.contains("Already favorited")
+
+        let (ok_bad, msg_bad) = like_post(auth, "123\"bad")
+        assert !ok_bad
+        assert msg_bad == "Invalid post ID"
+
+        http.ClientStubCtrl.on_post("/i/api/graphql/${DEFAULT_REPOST_GRAPHQL_ID}/CreateRetweet", 429, r#"{"errors":[{"message":"Rate limit exceeded"}]}"#)
+        let (ok_rl, msg_rl) = repost_post(auth, "12345")
+        assert !ok_rl
+        assert msg_rl.contains("HTTP 429")
+    }
+}
+
+test "load_auth_with_diag handles trimming, env parity, precedence, and malformed JSON" {
+    provide { std.sys.Env.Test, std.sys.MemFs() } {
+        std.sys.Env.Test.set("HOME", "/virtual")
+        std.sys.write_text("auth.json", r#"{ bad json"#)?
+        let (a_bad, diag_bad) = load_auth_with_diag()
+        assert a_bad is .None
+        assert diag_bad.contains("invalid JSON")
+
+        std.sys.write_text("auth.json", r#"{"auth_token":"  ftok  ","ct0":"fct0\n","like_graphql_id":"flike"}"#)?
+        let (a_file, diag_file) = load_auth_with_diag()
+        assert diag_file.is_empty()
+        let .Some(af) = a_file else { assert false }
+        assert af.auth_token == "ftok"
+        assert af.ct0 == "fct0"
+        assert af.like_graphql_id == "flike"
+
+        std.sys.Env.Test.set("X_AUTH_TOKEN", " etok ")
+        std.sys.Env.Test.set("X_CT0", " ect0 ")
+        std.sys.Env.Test.set("X_LIKE_GRAPHQL_ID", " elike ")
+        std.sys.Env.Test.set("X_REPOST_GRAPHQL_ID", " erep ")
+        std.sys.Env.Test.set("X_REPLY_GRAPHQL_ID", " eply ")
+        let (a_env, diag_env) = load_auth_with_diag()
+        assert diag_env.is_empty()
+        let .Some(ae) = a_env else { assert false }
+        assert ae.auth_token == "etok"
+        assert ae.ct0 == "ect0"
+        assert ae.like_graphql_id == "elike"
+        assert ae.repost_graphql_id == "erep"
+        assert ae.reply_graphql_id == "eply"
+    }
+}

@@ -1,0 +1,2469 @@
+namespace xterm
+
+@derive(Eq)
+pub enum UiMsg {
+    Select(u64),
+    SelectNext,
+    SelectPrev,
+    ToggleReplies,
+    LikeSelected,
+    RepostSelected,
+    ReplyChanged(str),
+    SendReply,
+    OpenLink(u64),
+    TabForYou,
+    TabFollowing,
+    ToggleSortMenu,
+    SortRecent,
+    SortPopular,
+    ToggleFx,
+    LoadMore,
+    Refresh,
+    Quit,
+}
+
+const AUTO_POLL_SECS: u64 = 15u64
+const MAX_AVATAR_CACHE: u64 = 160u64
+const MAX_MEDIA_CACHE: u64 = 32u64
+const MAX_IMG_FAILS: u64 = 256u64
+const MAX_POSTS_CAP: u64 = 500u64
+const MAX_IN_FLIGHT_IMG: u64 = 6u64
+const MAX_IMG_RETRIES: u64 = 2u64
+const IMG_RETRY_BACKOFF_SECS: u64 = 60u64
+const MAX_MEDIA_WIDTH: f32 = 540.0
+
+// Precomputed deterministic ember seeds so paint_stage avoids 52 static sin() calls per frame.
+const EMBER_H1: [f32; 26] = [
+    0.38397, 0.34834, 0.79089, 0.80227, 0.64807, 0.35654, 0.10829, 0.99517,
+    0.6916, 0.77056, 0.29661, 0.30583, 0.54483, 0.3623, 0.41892, 0.23108,
+    0.83757, 0.26206, 0.28153, 0.57139, 0.01692, 0.32639, 0.23482, 0.17305,
+    0.37157, 0.95426,
+]
+const EMBER_H2: [f32; 26] = [
+    0.57369, 0.20175, 0.9239, 0.68457, 0.16873, 0.40175, 0.54026, 0.9972,
+    0.62768, 0.31232, 0.50805, 0.11187, 0.44502, 0.03179, 0.93861, 0.58354,
+    0.62734, 0.14347, 0.76622, 0.97632, 0.19297, 0.80829, 0.21537, 0.17139,
+    0.84156, 0.4571,
+]
+
+@derive(Copy)
+struct MediaEntry {
+    id: ui.ImageId,
+    w: f32,
+    h: f32,
+}
+
+@derive(Copy)
+struct ImgFail {
+    count: u64,
+    retry_at: u64,
+}
+
+struct PostCache {
+    idx_lbl: str,
+    handle_lbl: str,
+    preview: str,
+    qt_lbl: str,
+    likes_lbl: str,
+    reposts_lbl: str,
+    ago_lbl: str,
+}
+
+enum BgReq {
+    LoadFeed { auth: XAuth, use_latest: bool, feed_gen: u64 },
+    PollFollowing { auth: XAuth, feed_gen: u64 },
+    LoadMore { auth: XAuth, cursor: str, use_latest: bool, feed_gen: u64 },
+    Replies { post_id: str },
+    Like { auth: XAuth, post_id: str },
+    Repost { auth: XAuth, post_id: str },
+    Reply { auth: XAuth, post_id: str, text: str },
+    OpenLink { url: str },
+    Avatar { url: str },
+    Media { url: str },
+}
+
+enum BgRes {
+    LoadFeedOk { feed_gen: u64, use_latest: bool, page: TimelinePage },
+    LoadFeedErr { feed_gen: u64, err: str },
+    PollOk { feed_gen: u64, page: TimelinePage },
+    PollDone { feed_gen: u64 },
+    LoadMoreOk { feed_gen: u64, use_latest: bool, page: TimelinePage },
+    LoadMoreErr { feed_gen: u64 },
+    Replies { post_id: str, posts: Vec<Post> },
+    RepliesErr { post_id: str },
+    LikeDone { post_id: str, ok: bool, err: str },
+    RepostDone { post_id: str, ok: bool, err: str },
+    ReplyDone { post_id: str, text: str, ok: bool, err: str },
+    OpenLinkDone { url: str, ok: bool, err: str },
+    Avatar { url: str, img: Option<image.Image> },
+    Media { url: str, img: Option<image.Image> },
+}
+
+struct UiState {
+    posts: Vec<Post>,
+    post_caches: Vec<PostCache>,
+    ticker_str: str,
+    ticker_rev: u64,
+    selected: u64,
+    replies: Vec<Post>,
+    replies_for_id: str,
+    replies_loaded: bool,
+    replies_loading: bool,
+    show_replies: bool,
+    bottom_cursor: str,
+    use_latest: bool,
+    sort_latest: bool,
+    sort_menu_open: bool,
+    fx_enabled: bool,
+    feed_gen: u64,
+    loading_feed: bool,
+    poll_inflight: bool,
+    load_more_inflight: bool,
+    ui_rev: u64,
+    posts_rev: u64,
+    replies_rev: u64,
+    avatars_rev: u64,
+    now_sec: u64,
+    last_poll_sec: u64,
+    avatars: Map<str, ui.ImageId>,
+    avatar_order: Vec<str>,
+    avatar_order_head: u64,
+    media_cache: Map<str, MediaEntry>,
+    media_order: Vec<str>,
+    media_order_head: u64,
+    img_inflight: Set<str>,
+    img_fails: Map<str, ImgFail>,
+    next_img_retry_sec: u64,
+    avatars_dirty: bool,
+    release_all_images: bool,
+    liked_ids: Set<str>,
+    like_inflight: Set<str>,
+    reposted_ids: Set<str>,
+    repost_inflight: Set<str>,
+    reply_draft: str,
+    reply_sending: bool,
+    pending_ui_reqs: Vec<BgReq>,
+    pending_img_reqs: Vec<BgReq>,
+    pending_ui: u64,
+    pending_img: u64,
+    status: str,
+    auth_diag: str,
+    auth: Option<XAuth>,
+}
+
+fn new_ui_state(auth: Option<XAuth>, auth_diag: str, init_sec: u64) -> UiState {
+    UiState {
+        posts: [],
+        post_caches: [],
+        ticker_str: "",
+        ticker_rev: 0u64,
+        selected: 0u64,
+        replies: [],
+        replies_for_id: "",
+        replies_loaded: false,
+        replies_loading: false,
+        show_replies: false,
+        bottom_cursor: "",
+        use_latest: true,
+        sort_latest: true,
+        sort_menu_open: false,
+        fx_enabled: true,
+        feed_gen: 0u64,
+        loading_feed: false,
+        poll_inflight: false,
+        load_more_inflight: false,
+        ui_rev: 1u64,
+        posts_rev: 1u64,
+        replies_rev: 1u64,
+        avatars_rev: 1u64,
+        now_sec: init_sec,
+        last_poll_sec: init_sec,
+        avatars: Map.new<str, ui.ImageId>(),
+        avatar_order: [],
+        avatar_order_head: 0u64,
+        media_cache: Map.new<str, MediaEntry>(),
+        media_order: [],
+        media_order_head: 0u64,
+        img_inflight: Set.new<str>(),
+        img_fails: Map.new<str, ImgFail>(),
+        next_img_retry_sec: 0u64,
+        avatars_dirty: true,
+        release_all_images: false,
+        liked_ids: Set.new<str>(),
+        like_inflight: Set.new<str>(),
+        reposted_ids: Set.new<str>(),
+        repost_inflight: Set.new<str>(),
+        reply_draft: "",
+        reply_sending: false,
+        pending_ui_reqs: [],
+        pending_img_reqs: [],
+        pending_ui: 0u64,
+        pending_img: 0u64,
+        status: "",
+        auth_diag: auth_diag.clone(),
+        auth: auth.clone(),
+    }
+}
+
+fn initials_of(handle: str) -> str {
+    if handle.is_empty() { return "?" }
+    if handle.len() >= 2 {
+        handle[0..handle.floor_char_boundary(2)].clone()
+    } else {
+        handle.clone()
+    }
+}
+
+fn clock_hms(sec: u64) -> str {
+    let h = (sec / 3600u64) % 24u64
+    let m = (sec / 60u64) % 60u64
+    let s = sec % 60u64
+    let hh = if h < 10u64 { "0${h}" } else { "${h}" }
+    let mm = if m < 10u64 { "0${m}" } else { "${m}" }
+    let ss = if s < 10u64 { "0${s}" } else { "${s}" }
+    "${hh}:${mm}:${ss}"
+}
+
+@overflow(wrap)
+fn mix_stamp(a: u64, b: u64) -> u64 {
+    (a ^ (b + 0x9e3779b97f4a7c15u64)) * 0xbf58476d1ce4e5b9u64
+}
+
+fn build_post_cache(p: Post, i: u64, now_sec: u64) -> PostCache {
+    let raw_prev = single_line_preview(p.text).trim()
+    let preview = if !raw_prev.is_empty() {
+        clip_text_chars(raw_prev, 108u64)
+    } else if !p.quote_handle.is_empty() {
+        let qprev = clip_text_chars(single_line_preview(p.quote_text).trim(), 80u64)
+        "qt @${p.quote_handle}: ${qprev}"
+    } else {
+        "[media]"
+    }
+    let qt_lbl = if !p.quote_handle.is_empty() { "qt @${p.quote_handle}" } else { "" }
+    PostCache {
+        idx_lbl: idx2(i),
+        handle_lbl: "@${p.handle}",
+        preview: preview,
+        qt_lbl: qt_lbl,
+        likes_lbl: "♥ ${fmt_count(p.likes)}",
+        reposts_lbl: "↻ ${fmt_count(p.reposts)}",
+        ago_lbl: format_ago_from_sec(p.created_epoch_sec, now_sec),
+    }
+}
+
+fn rebuild_ticker_cache(mut s: UiState) {
+    let tick_n = if s.posts.len() > 8u64 { 8u64 } else { s.posts.len() }
+    if tick_n == 0u64 {
+        s.ticker_str = ""
+        s.ticker_rev += 1u64
+        return
+    }
+    let b = std.text.Builder.with_capacity(tick_n * 80u64)
+    for i in 0..tick_n {
+        let tp = s.posts[i]
+        let tpv = clip_text_chars(single_line_preview(tp.text).trim(), 64u64)
+        b.push_str("@")
+        b.push_str(tp.handle)
+        b.push_str("  ")
+        b.push_str(tpv)
+        b.push_str("   ◆   ")
+    }
+    s.ticker_str = b.finish()
+    s.ticker_rev += 1u64
+}
+
+fn rebuild_post_caches(mut s: UiState) {
+    let out: Vec<PostCache> = []
+    if s.posts.len() > 0u64 {
+        out.reserve(s.posts.len())
+        for i in 0..s.posts.len() {
+            out.push(build_post_cache(s.posts[i], i, s.now_sec))
+        }
+    }
+    s.post_caches = out
+    rebuild_ticker_cache(mut s)
+    s.posts_rev += 1u64
+    s.ui_rev += 1u64
+}
+
+fn refresh_ago_caches(mut s: UiState) {
+    let n = s.posts.len()
+    if s.post_caches.len() != n {
+        rebuild_post_caches(mut s)
+        return
+    }
+    for i in 0..n {
+        s.post_caches[i].ago_lbl = format_ago_from_sec(s.posts[i].created_epoch_sec, s.now_sec)
+    }
+    s.posts_rev += 1u64
+    s.ui_rev += 1u64
+}
+
+fn find_post_index_by_id(posts: Vec<Post>, post_id: str) -> Option<u64> {
+    if post_id.is_empty() { return .None }
+    for i in 0..posts.len() {
+        if posts[i].id == post_id { return .Some(i) }
+    }
+    .None
+}
+
+fn sort_posts_in_place(mut s: UiState) {
+    if s.sort_latest { sort_posts_latest(mut s.posts) } else { sort_posts_popular(mut s.posts) }
+}
+
+fn restore_selection_by_id(mut s: UiState, sel_id: str) {
+    if s.posts.is_empty() {
+        s.selected = 0u64
+        return
+    }
+    if find_post_index_by_id(s.posts, sel_id) is .Some(ix) {
+        s.selected = ix
+    } else if s.selected >= s.posts.len() {
+        s.selected = s.posts.len() - 1u64
+    }
+}
+
+// ---------- stage painters (live canvas) ----------
+
+fn loop_secs(t: ui.Time) -> f32 {
+    let ns = t.ns % 3_600_000_000_000u64
+    (ns.to_f64() / 1.0e9).to_f32()
+}
+
+fn blob_r(a: f32, sec: f32, base: f32) -> f32 {
+    let m = 1.0
+        + 0.20 * std.f32.sin(3.0 * a + sec * 1.15)
+        + 0.13 * std.f32.sin(5.0 * a - sec * 0.83 + 1.7)
+        + 0.07 * std.f32.sin(8.0 * a + sec * 1.6 + 0.4)
+    base * m
+}
+
+fn paint_stage(mut c: ui.canvas.Ctx, t: ui.Time) {
+    let sec = loop_secs(t)
+    let w: f32 = 1120.0
+    let h: f32 = 740.0
+    let tau: f32 = 6.2831853
+    let crimson = ui.Color.from_rgb(0xe11d38, 1.0)
+    let ember = ui.Color.from_rgb(0xff3b57, 1.0)
+    let hot = ui.Color.from_rgb(0xff7286, 1.0)
+    let deep = ui.Color.from_rgb(0x7a0c1f, 1.0)
+    let rim_ink = deep.with_alpha(0.0)
+
+    // signal dial behind the reading pane: tick ring, counter-rotating arcs, orbiting droplets
+    let cx: f32 = 828.0
+    let cy: f32 = 582.0
+    let center = ui.canvas.Pt.new(cx, cy)
+    let rot = sec * 0.04
+    for i in 0..72u64 {
+        let a = rot + i.to_f32() * (tau / 72.0)
+        let major = i % 6u64 == 0u64
+        let r0: f32 = if major { 232.0 } else { 242.0 }
+        let r1: f32 = if major { 260.0 } else { 252.0 }
+        let ca = std.f32.cos(a)
+        let sa = std.f32.sin(a)
+        c.line(
+            ui.canvas.Pt.new(cx + ca * r0, cy + sa * r0),
+            ui.canvas.Pt.new(cx + ca * r1, cy + sa * r1),
+            ui.canvas.StrokeStyle { width: if major { 1.5 } else { 1.0 }, ink: crimson.with_alpha(if major { 0.34 } else { 0.13 }) },
+        )
+    }
+    let a1 = -sec * 0.10
+    c.ring(center, 282.0, a1, a1 + 1.25, 1.0, ui.canvas.StrokeStyle { width: 1.6, ink: crimson.with_alpha(0.38) })
+    c.ring(center, 282.0, a1 + 3.14159, a1 + 3.14159 + 0.8, 1.0, ui.canvas.StrokeStyle { width: 1.6, ink: crimson.with_alpha(0.26) })
+    let a2 = sec * 0.16 + 0.5
+    c.ring(center, 206.0, a2, a2 + 1.05, 1.0, ui.canvas.StrokeStyle { width: 1.3, ink: ember.with_alpha(0.26) })
+    c.ring(center, 206.0, a2 + 3.14159, a2 + 3.14159 + 0.55, 1.0, ui.canvas.StrokeStyle { width: 1.3, ink: ember.with_alpha(0.16) })
+    c.ring(center, 182.0, -sec * 0.05, -sec * 0.05 + tau, 1.0, ui.canvas.StrokeStyle { width: 1.0, ink: deep.with_alpha(0.24) })
+
+    // fluid blob: carry forward adjacent vertex coordinates to halve per-frame trig cost
+    let bx = cx + std.f32.sin(sec * 0.23) * 12.0
+    let by = cy + std.f32.cos(sec * 0.19) * 9.0
+    let ctr = ui.canvas.Pt.new(bx, by)
+    let nseg: u64 = 40u64
+    let nstep = tau / nseg.to_f32()
+    let core_ink = crimson.with_alpha(0.24)
+    let first_r = blob_r(0.0, sec, 120.0)
+    let first_pt = ui.canvas.Pt.new(bx + first_r, by)
+    let prev_pt = first_pt
+    for i in 0..nseg {
+        let next_pt = if i + 1u64 == nseg {
+            first_pt
+        } else {
+            let ang = (i + 1u64).to_f32() * nstep
+            let r = blob_r(ang, sec, 120.0)
+            ui.canvas.Pt.new(bx + std.f32.cos(ang) * r, by + std.f32.sin(ang) * r)
+        }
+        c.tri(ctr, prev_pt, next_pt, core_ink, rim_ink, rim_ink, 0u32)
+        prev_pt = next_pt
+    }
+
+    let in_n: u64 = 24u64
+    let in_step = tau / in_n.to_f32()
+    let in_phase = -sec * 0.2
+    let ictr = ui.canvas.Pt.new(bx - 8.0 + std.f32.sin(sec * 0.4) * 6.0, by - 10.0 + std.f32.cos(sec * 0.33) * 5.0)
+    let icore = hot.with_alpha(0.13)
+    let in_r0 = blob_r(in_phase * 1.3 + 0.7, sec * 1.2, 56.0)
+    let in_first = ui.canvas.Pt.new(ictr.x + std.f32.cos(in_phase) * in_r0, ictr.y + std.f32.sin(in_phase) * in_r0)
+    let in_prev = in_first
+    for i in 0..in_n {
+        let in_next = if i + 1u64 == in_n {
+            in_first
+        } else {
+            let ang = (i + 1u64).to_f32() * in_step + in_phase
+            let r = blob_r(ang * 1.3 + 0.7, sec * 1.2, 56.0)
+            ui.canvas.Pt.new(ictr.x + std.f32.cos(ang) * r, ictr.y + std.f32.sin(ang) * r)
+        }
+        c.tri(ictr, in_prev, in_next, icore, rim_ink, rim_ink, 0u32)
+        in_prev = in_next
+    }
+
+    // orbiting droplets: carry forward adjacent vertex coordinates per droplet
+    let drop_phase = sec * 0.6
+    let drop_step = tau / 6.0
+    for k in 0..3u64 {
+        let kf = k.to_f32()
+        let dir: f32 = if k % 2u64 == 0u64 { 1.0 } else { -1.0 }
+        let ang = sec * (0.34 + 0.07 * kf) * dir + kf * 2.3
+        let orb = 214.0 + 26.0 * std.f32.sin(sec * 0.5 + kf * 1.9)
+        let sx = bx + std.f32.cos(ang) * orb
+        let sy = by + std.f32.sin(ang) * orb * 0.86
+        let sr = 15.0 + 4.0 * std.f32.sin(sec * 0.9 + kf * 2.1)
+        let sc = ui.canvas.Pt.new(sx, sy)
+        let sink = ember.with_alpha(0.36)
+        let dr0 = sr * (1.0 + 0.18 * std.f32.sin(2.0 * drop_phase + sec + kf))
+        let d_first = ui.canvas.Pt.new(sx + std.f32.cos(drop_phase) * dr0, sy + std.f32.sin(drop_phase) * dr0)
+        let d_prev = d_first
+        for j in 0..6u64 {
+            let d_next = if j + 1u64 == 6u64 {
+                d_first
+            } else {
+                let b = (j + 1u64).to_f32() * drop_step + drop_phase
+                let rr = sr * (1.0 + 0.18 * std.f32.sin(2.0 * b + sec + kf))
+                ui.canvas.Pt.new(sx + std.f32.cos(b) * rr, sy + std.f32.sin(b) * rr)
+            }
+            c.tri(sc, d_prev, d_next, sink, rim_ink, rim_ink, 0u32)
+            d_prev = d_next
+        }
+    }
+
+    // drifting embers using precomputed hash seeds
+    for i in 0..26u64 {
+        let fi = i.to_f32()
+        let h1 = EMBER_H1[i]
+        let h2 = EMBER_H2[i]
+        let spd = 7.0 + h2 * 13.0
+        let yy = h - ((h2 * h + sec * spd) % h)
+        let xx = h1 * w + std.f32.sin(sec * 0.5 + fi * 1.3) * 22.0
+        let sz = 1.4 + h1 * 2.4
+        let tw = 0.5 + 0.5 * std.f32.sin(sec * (0.8 + h2 * 1.6) + fi * 2.2)
+        let ink = ember.with_alpha(0.10 + 0.34 * tw)
+        c.tri(
+            ui.canvas.Pt.new(xx, yy - sz),
+            ui.canvas.Pt.new(xx - sz * 0.72, yy + sz * 0.62),
+            ui.canvas.Pt.new(xx + sz * 0.72, yy + sz * 0.62),
+            ink, ink, ink, 0u32,
+        )
+    }
+
+    // ribbon field: undulating hairlines with pulses racing along them
+    for i in 0..12u64 {
+        let k = i.to_f32()
+        let y0 = -50.0 + k * 74.0
+        let p0 = ui.canvas.Pt.new(-70.0, y0 + std.f32.sin(sec * 0.31 + k * 0.72) * 42.0)
+        let c1 = ui.canvas.Pt.new(w * 0.34, y0 + std.f32.sin(sec * 0.43 + k * 0.5 + 1.1) * 120.0 - 70.0)
+        let c2 = ui.canvas.Pt.new(w * 0.68, y0 + std.f32.cos(sec * 0.37 + k * 0.6) * 120.0 + 70.0)
+        let p1 = ui.canvas.Pt.new(w + 70.0, y0 + std.f32.cos(sec * 0.29 + k * 0.8) * 42.0)
+        c.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle { width: 1.0, ink: crimson.with_alpha(0.07) })
+        let period_ns: u64 = 2_600_000_000u64 + i * 370_000_000u64
+        c.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
+            width: 2.0,
+            ink: ember.with_alpha(0.28),
+            s0: 0.0,
+            s1: 0.10,
+            tail_feather_px: 34.0,
+            drift: .Slide { period_ns: period_ns },
+        })
+    }
+}
+
+fn ecg_y(u: f32) -> f32 {
+    if u < 0.10 { return 0.0 }
+    if u < 0.18 { return -1.4 * std.f32.sin((u - 0.10) / 0.08 * 3.14159) }
+    if u < 0.24 { return 0.0 }
+    if u < 0.27 { return 2.4 * std.f32.sin((u - 0.24) / 0.03 * 3.14159) }
+    if u < 0.31 { return -11.0 * std.f32.sin((u - 0.27) / 0.04 * 3.14159) }
+    if u < 0.35 { return 4.2 * std.f32.sin((u - 0.31) / 0.04 * 3.14159) }
+    if u < 0.44 { return 0.0 }
+    if u < 0.56 { return -2.0 * std.f32.sin((u - 0.44) / 0.12 * 3.14159) }
+    0.0
+}
+
+fn paint_pulse(mut c: ui.canvas.Ctx, t: ui.Time, live: bool) {
+    let sec = if live { loop_secs(t) } else { 0.0 }
+    let w: f32 = 96.0
+    let base_y: f32 = 17.0
+    let crimson = ui.Color.from_rgb(0xe11d38, 1.0)
+    let n: u64 = 31u64
+    let span: f32 = 1.2
+    let last = (n - 1u64).to_f32()
+    let prev_f: f32 = 0.0
+    let prev_u = (sec * 0.62) % 1.0
+    let prev_y = base_y + ecg_y(prev_u)
+    for j in 0..n - 1u64 {
+        let f1 = (j + 1u64).to_f32() / last
+        let u1 = (f1 * span + sec * 0.62) % 1.0
+        let y1 = base_y + ecg_y(u1)
+        let edge = 1.0 - prev_f
+        let a: f32 = if u1 < prev_u { 0.0 } else { 0.16 + 0.76 * edge * edge }
+        if a > 0.0 {
+            c.line(
+                ui.canvas.Pt.new(prev_f * w, prev_y),
+                ui.canvas.Pt.new(f1 * w, y1),
+                ui.canvas.StrokeStyle { width: 1.4, ink: crimson.with_alpha(a) },
+            )
+        }
+        prev_f = f1
+        prev_u = u1
+        prev_y = y1
+    }
+}
+
+fn paint_rec(mut c: ui.canvas.Ctx, t: ui.Time, live: bool) {
+    let sec = if live { loop_secs(t) } else { 0.0 }
+    let crimson = ui.Color.from_rgb(0xe11d38, 1.0)
+    let p = 0.5 + 0.5 * std.f32.sin(sec * 3.4)
+    let center = ui.canvas.Pt.new(6.0, 6.0)
+    c.ring(center, 4.8, 0.0, 6.2831853, 1.0, ui.canvas.StrokeStyle { width: 1.0, ink: crimson.with_alpha(0.22 + 0.40 * p) })
+    c.ring(center, 2.3, 0.0, 6.2831853, 1.0, ui.canvas.StrokeStyle { width: 4.6, ink: crimson.with_alpha(0.55 + 0.45 * p) })
+}
+
+fn paint_drop(mut c: ui.canvas.Ctx, t: ui.Time, live: bool) {
+    let sec = if live { loop_secs(t) } else { 0.0 }
+    let black = ui.Color.from_rgb(0x070707, 1.0)
+    let cx = 10.0
+    let breathe = 0.84 + 0.16 * std.f32.sin(sec * 2.6)
+    let ink = black.with_alpha(breathe)
+    let tip = ui.canvas.Pt.new(cx, 2.0)
+    let left = ui.canvas.Pt.new(cx - 5.4, 12.0)
+    let right = ui.canvas.Pt.new(cx + 5.4, 12.0)
+    c.tri_solid(tip, left, right, ink, 0u32)
+    c.ring(ui.canvas.Pt.new(cx, 13.0), 2.5, 0.0, 6.2831853, 1.0, ui.canvas.StrokeStyle { width: 5.0, ink: ink })
+}
+
+// ---------- the broadsheet ----------
+
+fn ui_draw(s: UiState, mut v: ui.View<UiMsg>) {
+    // palette
+    let ink = ui.Color.from_rgb(0x050505, 1.0)
+    let ink_hi = ui.Color.from_rgb(0x0e0e10, 1.0)
+    let paper = ui.Color.from_rgb(0xe9e6de, 1.0)
+    let paper_dim = ui.Color.from_rgb(0xb5b1a7, 1.0)
+    let muted = ui.Color.from_rgb(0x7a776f, 1.0)
+    let faint = ui.Color.from_rgb(0x4b4842, 1.0)
+    let rule_c = ui.Color.from_rgb(0x201f1e, 1.0)
+    let rule_hi = ui.Color.from_rgb(0x383632, 1.0)
+    let crimson = ui.Color.from_rgb(0xe11d38, 1.0)
+    let crimson_hi = ui.Color.from_rgb(0xff3a56, 1.0)
+    let crimson_deep = ui.Color.from_rgb(0x6b0b1c, 1.0)
+    let crimson_tint = ui.Color.from_rgb(0x1a090c, 1.0)
+    let black = ui.Color.from_rgb(0x070707, 1.0)
+    let black_soft = ui.Color.from_rgb(0x070707, 0.74)
+
+    // shared type
+    let f_stamp = ui.Font.sized(24.0, ui.FACE_USER)
+    let f_name = ui.Font.sized(32.0, ui.FACE_USER)
+    let f_clock = ui.Font.sized(18.0, ui.FACE_USER)
+    let f_tiny = ui.Font.sized(10.5, ui.FACE_MONO)
+    let f_small = ui.Font.sized(11.5, ui.FACE_MONO)
+    let f_btn = ui.Font.sized(12.0, ui.FACE_BOLD)
+
+    // shared styles (interned per-frame; never cached across draws)
+    let root_st = v.style(ui.Style.plain().with_bg(ink))
+    let rule_st = v.style(ui.Style.plain().with_bg(rule_c))
+    let crimson_rule_st = v.style(ui.Style.plain().with_bg(crimson))
+    let detail_in_st = v.style(ui.Style { fade_enter: true, enter_dy: 12.0 })
+    let ghost_wrap_st = v.style(ui.Style.plain().with_pad(ui.Insets { left: 0.0, top: 0.0, right: 34.0, bottom: 0.0 }))
+    let mast_st = v.style(ui.Style.plain().with_pad(ui.Insets { left: 22.0, right: 22.0, top: 0.0, bottom: 0.0 }))
+    let stamp_st = v.style(ui.Style.plain().with_bg(crimson).with_pad_xy(10.0, 5.0))
+    let stamp_txt = v.style(ui.Style.plain().with_color(black).with_font(f_stamp))
+    let sub_txt = v.style(ui.Style.plain().with_color(muted).with_font(f_tiny))
+    let live_txt = v.style(ui.Style.plain().with_color(crimson).with_font(ui.Font.sized(11.0, ui.FACE_BOLD)))
+    let clock_txt = v.style(ui.Style.plain().with_color(paper).with_font(f_clock))
+    let act_on_st = v.style(ui.Style { bg: .Some(crimson), hover_bg: .Some(crimson_hi), pressed_bg: .Some(crimson_deep), color: .Some(black), hover_color: .Some(black), pressed_color: .Some(black), font: f_btn, border_w: 1.0, border: .Some(crimson), hover_border: .Some(crimson_hi), pressed_border: .Some(crimson), pad: ui.Insets.xy(13.0, 7.0), radius: 1.0, animate: true, transition: .Curve(ui.motion.POP.enter) })
+    let ftr_st = v.style(ui.Style.plain().with_pad(ui.Insets { left: 22.0, right: 22.0, top: 0.0, bottom: 0.0 }))
+    let status_st = v.style(ui.Style.plain().with_color(crimson).with_font(f_small))
+    let key_st = v.style(ui.Style.plain().with_color(paper_dim).with_font(ui.Font.sized(11.0, ui.FACE_BOLD)))
+    let key_lbl_st = v.style(ui.Style.plain().with_color(faint).with_font(f_small))
+
+    let has_auth = s.auth is .Some(_)
+    let now_sec = s.now_sec
+    let tab_target: f32 = if s.use_latest { 100.0 } else { 0.0 }
+    let live_fx = has_auth && s.fx_enabled
+
+    v.stack("root_stack", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // live background sheet only when authenticated and FX enabled (SETUP stays idle)
+        if live_fx {
+            v.canvas_styled("stage_fx", ui.Size { w: 1120.0, h: 740.0 }, root_st) { mut c, t =>
+                paint_stage(mut c, t)
+            }
+        }
+
+        v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            // ================= MASTHEAD =================
+            v.row("masthead", ui.Box { w: .Fill, h: .Fixed(72.0), align: .Center, justify: .SpaceBetween, style: mast_st }) { mut v =>
+                v.row("mh_left", ui.Box { w: .Hug, gap: 14.0, align: .Center }) { mut v =>
+                    v.row("stamp", ui.Box { w: .Hug, h: .Hug, style: stamp_st }) { mut v =>
+                        v.text("stamp_txt", "BX", stamp_txt)
+                    }
+                    v.text("word_sub", "a blood x client", sub_txt)
+                    if has_auth {
+                        let f_tab = ui.Font.aligned(12.0, ui.FACE_BOLD, .Center)
+                        let tab_on = v.style(ui.Style { bg: .Some(ink), hover_bg: .Some(ink), pressed_bg: .Some(ink), color: .Some(paper), hover_color: .Some(paper), pressed_color: .Some(paper), font: f_tab, radius: 0.0 })
+                        let tab_off = v.style(ui.Style { bg: .Some(ink), hover_bg: .Some(ink_hi), pressed_bg: .Some(ink_hi), color: .Some(muted), hover_color: .Some(paper_dim), pressed_color: .Some(paper), font: f_tab, radius: 0.0, animate: true, transition: .Curve(ui.motion.SETTLE.enter) })
+                        let tab_ind_st = v.style(ui.Style.plain().with_bg(crimson))
+                        v.rect("mh_gap", ui.Box { w: .Fixed(14.0), h: .Fixed(1.0), style: rule_st })
+                        v.stack("tabs", ui.Box { w: .Fixed(200.0), h: .Fixed(40.0) }) { mut v =>
+                            let ind_x = v.spring("tab_ind", tab_target, ui.motion.MORPH)
+                            v.row("tab_rule_row", ui.Box { w: .Fill, h: .Fill, align: .End }) { mut v =>
+                                v.spacer("tab_off", .Fixed(ind_x), .Hug)
+                                v.rect("tab_ind", ui.Box { w: .Fixed(100.0), h: .Fixed(2.0), style: tab_ind_st })
+                            }
+                            v.row("tab_btns", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center }) { mut v =>
+                                v.button_box("tab_foryou", "FOR YOU", .Fixed(100.0), .Fixed(38.0), if !s.use_latest { tab_on } else { tab_off }, UiMsg.TabForYou)
+                                v.button_box("tab_following", "FOLLOWING", .Fixed(100.0), .Fixed(38.0), if s.use_latest { tab_on } else { tab_off }, UiMsg.TabFollowing)
+                            }
+                        }
+                    }
+                }
+                v.row("mh_right", ui.Box { w: .Hug, gap: 16.0, align: .Center }) { mut v =>
+                    if has_auth {
+                        if s.fx_enabled {
+                            v.canvas("pulse_fx", ui.Size { w: 96.0, h: 26.0 }) { mut c, t =>
+                                paint_pulse(mut c, t, true)
+                            }
+                        } else {
+                            v.canvas_static("pulse_fx_s", ui.Size { w: 96.0, h: 26.0 }) { mut c =>
+                                paint_pulse(mut c, ui.Time.from_ns(0u64), false)
+                            }
+                        }
+                        v.row("live_tag", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                            if s.fx_enabled {
+                                v.canvas("rec_dot", ui.Size { w: 12.0, h: 12.0 }) { mut c, t =>
+                                    paint_rec(mut c, t, true)
+                                }
+                            } else {
+                                v.canvas_static("rec_dot_s", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                                    paint_rec(mut c, ui.Time.from_ns(0u64), false)
+                                }
+                            }
+                            v.text("live_txt", "LIVE", live_txt)
+                        }
+                    } else {
+                        v.text("setup_tag", "SETUP", live_txt)
+                    }
+                    v.text("clock", clock_hms(now_sec), clock_txt)
+                    if has_auth {
+                        let sort_st = v.style(ui.Style { bg: .Some(ink_hi), hover_bg: .Some(crimson_tint), pressed_bg: .Some(crimson_deep), color: .Some(paper_dim), hover_color: .Some(paper), pressed_color: .Some(paper), font: f_btn, border_w: 1.0, border: .Some(rule_hi), hover_border: .Some(crimson), pressed_border: .Some(crimson), pad: ui.Insets.xy(11.0, 6.0), radius: 1.0, animate: true, transition: .Curve(ui.motion.SETTLE.enter) })
+                        let sort_open = v.style(ui.Style { bg: .Some(crimson), hover_bg: .Some(crimson_hi), pressed_bg: .Some(crimson_deep), color: .Some(black), hover_color: .Some(black), pressed_color: .Some(black), font: f_btn, border_w: 1.0, border: .Some(crimson), hover_border: .Some(crimson_hi), pad: ui.Insets.xy(11.0, 6.0), radius: 1.0, animate: true, transition: .Curve(ui.motion.SETTLE.enter) })
+                        let sort_lbl = if s.sort_latest { "RECENT ▾" } else { "POPULAR ▾" }
+                        v.button_styled("sort_btn", sort_lbl, if s.sort_menu_open { sort_open } else { sort_st }, UiMsg.ToggleSortMenu)
+                    }
+                }
+            }
+            v.rect("mast_rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: rule_st })
+
+            if !has_auth {
+                // ================= SETUP GUIDE =================
+                let setup_head_st = v.style(ui.Style.plain().with_color(paper).with_font(f_name))
+                let setup_sec_st = v.style(ui.Style.plain().with_color(crimson).with_font(ui.Font.sized(12.5, ui.FACE_BOLD)))
+                let setup_lead_st = v.style(ui.Style.plain().with_color(paper_dim).with_font(ui.Font.sized(14.5, ui.FACE_MONO)))
+                let setup_body_st = v.style(ui.Style.plain().with_color(paper).with_font(ui.Font.sized(13.0, ui.FACE_MONO)))
+                let setup_dim_st = v.style(ui.Style.plain().with_color(muted).with_font(ui.Font.sized(12.0, ui.FACE_MONO)))
+                let setup_num_st = v.style(ui.Style.plain().with_color(crimson).with_font(ui.Font.sized(13.0, ui.FACE_BOLD)))
+                let setup_card_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0b0b0d, 1.0)), border_w: 1.0, border: .Some(rule_hi), pad: ui.Insets.xy(16.0, 12.0), radius: 2.0 })
+                let setup_code_st = v.style(ui.Style.plain().with_color(paper).with_font(ui.Font.sized(13.0, ui.FACE_MONO)))
+                let setup_warn_st = v.style(ui.Style.plain().with_color(paper_dim).with_font(ui.Font.sized(12.5, ui.FACE_MONO)))
+
+                v.stack("setup_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.col("setup_ghost_wrap", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: ghost_wrap_st }) { mut v =>
+                        v.text("setup_ghost", "BX", v.style(ui.Style.plain().with_color(crimson).with_font(ui.Font.sized(230.0, ui.FACE_USER)).with_opacity(0.032)))
+                    }
+                    v.scroll("setup_scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                        v.col("setup_wrap", ui.Box { w: .Fill, gap: 18.0, pad: ui.Insets { left: 40.0, right: 40.0, top: 28.0, bottom: 36.0 }, style: detail_in_st }) { mut v =>
+                            v.col("setup_hdr", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                                v.text("setup_kicker", "◆ AUTHENTICATION REQUIRED", setup_sec_st)
+                                v.text("setup_title", "CONNECT YOUR X ACCOUNT", setup_head_st)
+                                v.text("setup_lead", "No X session keys were found. Grab two browser cookies below and save them locally (or export env vars).", setup_lead_st)
+                                if !s.auth_diag.is_empty() {
+                                    v.row("setup_diag", ui.Box { w: .Fill, gap: 10.0, align: .Start }) { mut v =>
+                                        v.rect("setup_diag_bar", ui.Box { w: .Fixed(2.0), h: .Fill, style: crimson_rule_st })
+                                        v.text("setup_diag_txt", "Diagnostic: ${s.auth_diag}", setup_warn_st)
+                                    }
+                                }
+                            }
+                            v.row("setup_rule", ui.Box { w: .Fill, h: .Fixed(1.0) }) { mut v =>
+                                v.rect("setup_rule_lead", ui.Box { w: .Fixed(72.0), h: .Fixed(1.0), style: crimson_rule_st })
+                                v.rect("setup_rule_rest", ui.Box { w: .Fill, h: .Fixed(1.0), style: rule_st })
+                            }
+
+                            // Step 1: get cookies
+                            v.col("setup_s1", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+                                v.text("s1_h", "01 / HOW TO GET auth_token AND ct0  (REQUIRED)", setup_sec_st)
+                                v.row("s1_1", ui.Box { w: .Fill, gap: 10.0, align: .Start }) { mut v =>
+                                    v.text("s1_1n", "1.", setup_num_st)
+                                    v.text("s1_1t", "Open https://x.com in your browser and sign in to your account.", setup_body_st)
+                                }
+                                v.row("s1_2", ui.Box { w: .Fill, gap: 10.0, align: .Start }) { mut v =>
+                                    v.text("s1_2n", "2.", setup_num_st)
+                                    v.text("s1_2t", "Open Developer Tools: Cmd+Option+I (macOS) or F12 / Ctrl+Shift+I (Windows/Linux).", setup_body_st)
+                                }
+                                v.row("s1_3", ui.Box { w: .Fill, gap: 10.0, align: .Start }) { mut v =>
+                                    v.text("s1_3n", "3.", setup_num_st)
+                                    v.text("s1_3t", "Go to Application (Chrome, Arc, Brave, Edge) or Storage (Firefox) -> Cookies -> https://x.com.", setup_body_st)
+                                }
+                                v.row("s1_4", ui.Box { w: .Fill, gap: 10.0, align: .Start }) { mut v =>
+                                    v.text("s1_4n", "4.", setup_num_st)
+                                    v.text("s1_4t", "Copy the exact Value column for both auth_token and ct0.", setup_body_st)
+                                }
+                            }
+
+                            // Step 2: where to put them
+                            v.col("setup_s2", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                                v.text("s2_h", "02 / WHERE TO PUT THEM", setup_sec_st)
+                                v.text("s2_a_lbl", "Option A — Local file (recommended): copy auth.example.json to ./auth.json in the project folder:", setup_body_st)
+                                v.col("s2_a_card", ui.Box { w: .Fill, gap: 3.0, style: setup_card_st }) { mut v =>
+                                    v.text("s2_a_1", "{", setup_code_st)
+                                    v.text("s2_a_2", "  \"auth_token\": \"<your_auth_token>\",", setup_code_st)
+                                    v.text("s2_a_3", "  \"ct0\": \"<your_ct0>\"", setup_code_st)
+                                    v.text("s2_a_4", "}", setup_code_st)
+                                }
+                                v.text("s2_a_note", "Fallback path also checked: ~/.config/xterm/auth.json  (auth.json is already in .gitignore; run chmod 600 auth.json)", setup_dim_st)
+                                v.text("s2_b_lbl", "Option B — Environment variables (checked first, before auth.json):", setup_body_st)
+                                v.col("s2_b_card", ui.Box { w: .Fill, gap: 3.0, style: setup_card_st }) { mut v =>
+                                    v.text("s2_b_1", "export X_AUTH_TOKEN=\"<your_auth_token>\"", setup_code_st)
+                                    v.text("s2_b_2", "export X_CT0=\"<your_ct0>\"", setup_code_st)
+                                }
+                            }
+
+                            // Step 3: optional overrides
+                            v.col("setup_s3", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                                v.text("s3_h", "03 / OPTIONAL OVERRIDES  (ONLY IF X ROTATES QUERY IDS)", setup_sec_st)
+                                v.text("s3_sub", "Built-in defaults are already included. If timelines or actions fail, inspect the Network tab (filter: graphql) while reloading x.com:", setup_dim_st)
+                                v.text("s3_1", "• bearer / X_BEARER  —  Authorization: Bearer <token> header", setup_dim_st)
+                                v.text("s3_2", "• graphql_id / X_HOME_GRAPHQL_ID  —  ID from /i/api/graphql/<ID>/HomeTimeline (For You)", setup_dim_st)
+                                v.text("s3_3", "• latest_graphql_id / X_LATEST_GRAPHQL_ID  —  ID from /i/api/graphql/<ID>/HomeLatestTimeline (Following)", setup_dim_st)
+                                v.text("s3_4", "• like/repost/reply_graphql_id  —  X_LIKE_GRAPHQL_ID, X_REPOST_GRAPHQL_ID, X_REPLY_GRAPHQL_ID", setup_dim_st)
+                            }
+
+                            // Security warning
+                            v.row("setup_warn", ui.Box { w: .Fill, gap: 14.0, align: .Start }) { mut v =>
+                                v.rect("setup_warn_bar", ui.Box { w: .Fixed(2.0), h: .Fill, style: crimson_rule_st })
+                                v.col("setup_warn_c", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                                    v.text("setup_warn_h", "KEEP THESE PRIVATE", setup_sec_st)
+                                    v.text("setup_warn_t", "auth_token and ct0 give full access to your X account. Never commit auth.json or share these values publicly.", setup_warn_st)
+                                }
+                            }
+
+                            // Actions
+                            v.row("setup_actions", ui.Box { w: .Fill, gap: 14.0, align: .Center }) { mut v =>
+                                v.button_styled("reload_creds_btn", "RELOAD CREDENTIALS", act_on_st, UiMsg.Refresh)
+                                v.text("setup_act_hint", "or press r after saving auth.json  ·  q to quit", setup_dim_st)
+                            }
+                        }
+                    }
+                }
+            } else {
+                // feed/detail type & styles (only interned when authenticated)
+                let f_sec = ui.Font.sized(26.0, ui.FACE_USER)
+                let f_kick = ui.Font.sized(26.0, ui.FACE_USER)
+                let f_count = ui.Font.sized(22.0, ui.FACE_USER)
+                let f_idx = ui.Font.sized(16.0, ui.FACE_USER)
+                let f_mono = ui.Font.sized(13.0, ui.FACE_MONO)
+                let f_prev = ui.Font.sized(13.5, ui.FACE_MONO)
+                let f_read = ui.Font.sized(16.5, ui.FACE_MONO)
+                let f_rep = ui.Font.sized(14.0, ui.FACE_MONO)
+                let f_quote = ui.Font.sized(14.5, ui.FACE_MONO)
+                let f_tick = ui.Font.sized(12.0, ui.FACE_MONO)
+
+                let row_norm_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ink_hi), animate: true, transition: .Curve(ui.motion.SETTLE.enter), fade_enter: true, enter_dy: 10.0 })
+                let row_sel_st = v.style(ui.Style { bg: .Some(crimson), hover_bg: .Some(crimson), animate: true, transition: .Curve(ui.motion.SETTLE.enter), fade_enter: true, enter_dy: 10.0 })
+                let rep_in_st = v.style(ui.Style { fade_enter: true, enter_dy: 8.0 })
+
+                let ticker_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x08080a, 1.0)) })
+                let tick_tag_st = v.style(ui.Style { bg: .Some(crimson), pad: ui.Insets.xy(13.0, 6.0), radius: 0.0 })
+                let tick_tag_txt = v.style(ui.Style.plain().with_color(black).with_font(ui.Font.sized(12.0, ui.FACE_USER)))
+                let tick_view_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x08080a, 1.0)), clip_children: true, pad: ui.Insets { left: 14.0, right: 0.0, top: 0.0, bottom: 0.0 } })
+                let tick_txt_st = v.style(ui.Style.plain().with_color(paper_dim).with_font(f_tick))
+
+                let feed_head_st = v.style(ui.Style.plain().with_pad(ui.Insets { left: 20.0, right: 20.0, top: 0.0, bottom: 0.0 }))
+                let sec_st = v.style(ui.Style.plain().with_color(paper).with_font(f_sec))
+                let dot_st = v.style(ui.Style.plain().with_color(crimson).with_font(ui.Font.sized(11.0, ui.FACE_MONO)))
+                let count_st = v.style(ui.Style.plain().with_color(crimson).with_font(f_count))
+                let idx_st = v.style(ui.Style.plain().with_color(faint).with_font(f_idx))
+                let idx_sel_st = v.style(ui.Style.plain().with_color(black).with_font(f_idx))
+                let handle_st = v.style(ui.Style.plain().with_color(crimson).with_font(ui.Font.sized(12.5, ui.FACE_BOLD)))
+                let handle_sel_st = v.style(ui.Style.plain().with_color(black).with_font(ui.Font.sized(12.5, ui.FACE_BOLD)))
+                let time_st = v.style(ui.Style.plain().with_color(muted).with_font(f_small))
+                let time_sel_st = v.style(ui.Style.plain().with_color(black_soft).with_font(f_small))
+                let prev_st = v.style(ui.Style.plain().with_color(paper_dim).with_font(f_prev))
+                let prev_sel_st = v.style(ui.Style.plain().with_color(black).with_font(f_prev))
+                let meta_st = v.style(ui.Style.plain().with_color(muted).with_font(f_small))
+                let meta_sel_st = v.style(ui.Style.plain().with_color(black_soft).with_font(f_small))
+                let rule_pad_st = v.style(ui.Style.plain().with_bg(rule_c).with_pad(ui.Insets { left: 20.0, right: 20.0, top: 0.0, bottom: 0.0 }))
+                let rule_sel_pad_st = v.style(ui.Style.plain().with_bg(ui.Color.from_rgb(0x070707, 0.28)).with_pad(ui.Insets { left: 20.0, right: 20.0, top: 0.0, bottom: 0.0 }))
+                let rule_plain_pad_st = v.style(ui.Style.plain().with_pad(ui.Insets { left: 20.0, right: 20.0, top: 0.0, bottom: 0.0 }))
+
+                let kick_st = v.style(ui.Style.plain().with_color(crimson).with_font(f_kick))
+                let kick_of_st = v.style(ui.Style.plain().with_color(muted).with_font(f_small))
+                let kick_mode_st = v.style(ui.Style.plain().with_color(paper_dim).with_font(ui.Font.sized(11.0, ui.FACE_BOLD)))
+                let name_st = v.style(ui.Style.plain().with_color(paper).with_font(f_name))
+                let handle_big_st = v.style(ui.Style.plain().with_color(crimson).with_font(ui.Font.sized(13.0, ui.FACE_BOLD)))
+                let read_st = v.style(ui.Style.plain().with_color(paper).with_font(f_read))
+                let link_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0d0d0f, 1.0)), hover_bg: .Some(crimson_tint), pressed_bg: .Some(crimson_deep), color: .Some(crimson_hi), hover_color: .Some(paper), pressed_color: .Some(paper), font: ui.Font.sized(13.0, ui.FACE_MONO), pad: ui.Insets.xy(8.0, 5.0), radius: 1.0 })
+                let quote_a_st = v.style(ui.Style.plain().with_color(paper).with_font(ui.Font.sized(13.0, ui.FACE_BOLD)))
+                let quote_h_st = v.style(ui.Style.plain().with_color(crimson).with_font(f_mono))
+                let quote_t_st = v.style(ui.Style.plain().with_color(paper_dim).with_font(f_quote))
+                let act_st = v.style(ui.Style { bg: .Some(ink_hi), hover_bg: .Some(crimson_tint), pressed_bg: .Some(crimson_deep), color: .Some(paper), hover_color: .Some(crimson_hi), pressed_color: .Some(paper), font: f_btn, border_w: 1.0, border: .Some(rule_hi), hover_border: .Some(crimson), pressed_border: .Some(crimson), pad: ui.Insets.xy(13.0, 7.0), radius: 1.0, animate: true, transition: .Curve(ui.motion.POP.enter) })
+                let hint_st = v.style(ui.Style.plain().with_color(ui.Color.from_rgb(0x605d56, 1.0)).with_font(f_tiny))
+                let rb_prompt_st = v.style(ui.Style.plain().with_color(crimson).with_font(ui.Font.sized(16.0, ui.FACE_BOLD)))
+                let field_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0b0b0d, 1.0)), color: .Some(paper), font: ui.Font.sized(14.0, ui.FACE_MONO), border_w: 1.0, border: .Some(rule_hi), hover_border: .Some(rule_hi), pressed_border: .Some(crimson), pad: ui.Insets.xy(12.0, 9.0), radius: 1.0 })
+                let send_st = v.style(ui.Style { bg: .Some(crimson), hover_bg: .Some(crimson_hi), pressed_bg: .Some(crimson_deep), radius: 1.0, animate: true, transition: .Curve(ui.motion.POP.enter) })
+                let r_count_st = v.style(ui.Style.plain().with_color(crimson).with_font(ui.Font.sized(12.0, ui.FACE_BOLD)))
+                let rep_handle_st = v.style(ui.Style.plain().with_color(crimson).with_font(ui.Font.sized(12.5, ui.FACE_BOLD)))
+                let rep_text_st = v.style(ui.Style.plain().with_color(paper_dim).with_font(f_rep))
+                let avatar_sm_st = v.style(ui.Style.plain().with_bg(crimson_tint).with_color(crimson).with_font(ui.Font.aligned(11.0, ui.FACE_BOLD, .Center)))
+                let avatar_big_st = v.style(ui.Style.plain().with_bg(crimson).with_color(black).with_font(ui.Font.aligned(20.0, ui.FACE_USER, .Center)))
+
+                // ================= TICKER =================
+                let tick_one = s.ticker_str
+                let tick_w = v.measure_text(tick_one, f_tick)
+                if !(tick_w > 1.0) { tick_w = 1.0 }
+                let tick_str = if tick_one.is_empty() { "" } else { "${tick_one}${tick_one}${tick_one}" }
+                let tick_off: f32 = if s.fx_enabled && !tick_one.is_empty() {
+                    let tick_sec = (v.now_ns % 3_600_000_000_000u64).to_f64() / 1.0e9
+                    let turns = tick_sec * 38.0 / tick_w.to_f64()
+                    let frac = turns - std.f64.floor(turns)
+                    (frac * tick_w.to_f64()).to_f32()
+                } else {
+                    0.0
+                }
+                v.row("ticker", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, style: ticker_st }) { mut v =>
+                    v.row("tick_tag", ui.Box { w: .Hug, h: .Hug, align: .Center, style: tick_tag_st }) { mut v =>
+                        v.text("tick_tag_txt", "WIRE", tick_tag_txt)
+                    }
+                    v.row("tick_view", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, style: tick_view_st }) { mut v =>
+                        v.row("tick_line", ui.Box { w: .Fixed(60000.0), h: .Hug, align: .Center }) { mut v =>
+                            v.text("tick_txt", tick_str, tick_txt_st)
+                            let _ = v.slide_text(-tick_off, 0.0, 0.0)
+                        }
+                    }
+                }
+                v.rect("ticker_rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: rule_st })
+
+                // ================= SPLIT =================
+                v.row("split", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                    // ---------- feed index (memoized across FX ticks & typing) ----------
+                    v.col("feed_col", ui.Box { w: .Fixed(408.0), h: .Fill, gap: 0.0 }) { mut v =>
+                        v.row("feed_head", ui.Box { w: .Fill, h: .Fixed(76.0), align: .Center, justify: .SpaceBetween, style: feed_head_st }) { mut v =>
+                            v.col("fh_l", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                                v.row("fh_t", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                    v.text("fh_dot", "◆", dot_st)
+                                    v.text("fh_title", "TIMELINE", sec_st)
+                                }
+                                v.text("fh_sub", if s.use_latest { "following · newest first" } else { "for you · newest first" }, sub_txt)
+                            }
+                            v.row("fh_r", ui.Box { w: .Hug, gap: 6.0, align: .End }) { mut v =>
+                                v.text("fh_n", "${s.posts.len()}", count_st)
+                                v.text("fh_nl", if s.posts.len() == 1u64 { "post" } else { "posts" }, sub_txt)
+                            }
+                        }
+                        v.rect("feed_rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: rule_st })
+                        v.scroll("feed_scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                            let feed_stamp = mix_stamp(mix_stamp(s.posts_rev, s.selected), s.now_sec)
+                            if v.begin_memo("feed_list", feed_stamp) is .Some(feed_mg) {
+                                let cache_ok = s.post_caches.len() == s.posts.len()
+                                for i in 0..s.posts.len() {
+                                    let p = s.posts[i]
+                                    let is_sel = i == s.selected
+                                    let pc = if cache_ok { s.post_caches[i].clone() } else { build_post_cache(p, i, now_sec) }
+                                    v.col("post_${p.id}", ui.Box { w: .Fill, gap: 0.0, style: if is_sel { row_sel_st } else { row_norm_st } }) { mut v =>
+                                        v.on_click(UiMsg.Select(i))
+                                        v.row("pr_rule_${i}", ui.Box { w: .Fill, h: .Fixed(1.0), style: if is_sel { rule_sel_pad_st } else { rule_plain_pad_st } }) { mut v =>
+                                            v.rect("pr_rule_in_${i}", ui.Box { w: .Fill, h: .Fixed(1.0), style: if is_sel { rule_sel_pad_st } else { rule_pad_st } })
+                                        }
+                                        v.col("pr_in_${i}", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets { left: 20.0, right: 20.0, top: 13.0, bottom: 13.0 } }) { mut v =>
+                                            v.row("pr_h_${i}", ui.Box { w: .Fill, gap: 10.0, align: .Start }) { mut v =>
+                                                v.col("pr_ix_${i}", ui.Box { w: .Fixed(28.0), h: .Hug }) { mut v =>
+                                                    v.text("pr_ix_t_${i}", pc.idx_lbl, if is_sel { idx_sel_st } else { idx_st })
+                                                }
+                                                v.row("pr_h2_${i}", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                                                    v.text("pr_handle_${i}", pc.handle_lbl, if is_sel { handle_sel_st } else { handle_st })
+                                                    v.text("pr_time_${i}", pc.ago_lbl, if is_sel { time_sel_st } else { time_st })
+                                                }
+                                            }
+                                            v.row("pr_b_${i}", ui.Box { w: .Fill, gap: 10.0, align: .Start }) { mut v =>
+                                                v.spacer("pr_bg_${i}", .Fixed(28.0), .Hug)
+                                                v.text("pr_prev_${i}", pc.preview, if is_sel { prev_sel_st } else { prev_st })
+                                            }
+                                            v.row("pr_f_${i}", ui.Box { w: .Fill, gap: 12.0, align: .Center }) { mut v =>
+                                                v.spacer("pr_fg_${i}", .Fixed(28.0), .Hug)
+                                                v.text("pr_likes_${i}", pc.likes_lbl, if is_sel { meta_sel_st } else { meta_st })
+                                                v.text("pr_reposts_${i}", pc.reposts_lbl, if is_sel { meta_sel_st } else { meta_st })
+                                                if !pc.qt_lbl.is_empty() {
+                                                    v.text("pr_qt_${i}", pc.qt_lbl, if is_sel { meta_sel_st } else { meta_st })
+                                                }
+                                                if !p.media_urls.is_empty() {
+                                                    v.text("pr_media_${i}", "▣ media", if is_sel { meta_sel_st } else { meta_st })
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                v.row("feed_end_rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: rule_plain_pad_st }) { mut v =>
+                                    v.rect("feed_end_rule_in", ui.Box { w: .Fill, h: .Fixed(1.0), style: rule_st })
+                                }
+                                v.end_memo(move feed_mg)
+                            }
+                        }
+                    }
+                    v.rect("vrule", ui.Box { w: .Fixed(1.0), h: .Fill, style: rule_st })
+
+                    // ---------- reading pane ----------
+                    v.stack("detail_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        v.col("ghost_wrap", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: ghost_wrap_st }) { mut v =>
+                            v.text("ghost", "BX", v.style(ui.Style.plain().with_color(crimson).with_font(ui.Font.sized(230.0, ui.FACE_USER)).with_opacity(0.032)))
+                        }
+                        v.scroll("detail_scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                            if s.selected < s.posts.len() {
+                                let p = s.posts[s.selected]
+                                let ago = if s.post_caches.len() == s.posts.len() {
+                                    s.post_caches[s.selected].ago_lbl
+                                } else {
+                                    format_ago_from_sec(p.created_epoch_sec, now_sec)
+                                }
+                                let clean_ts = if !p.created_at_short.is_empty() {
+                                    p.created_at_short
+                                } else {
+                                    format_created_at(p.created_at)
+                                }
+                                let is_liked = s.liked_ids.contains(p.id)
+                                let is_reposted = s.reposted_ids.contains(p.id)
+                                let has_post_replies = s.replies_for_id == p.id && s.replies_loaded
+                                let rep_btn_lbl = if has_post_replies {
+                                    "↳  REPLIES ${s.replies.len()}"
+                                } else if s.replies_loading && s.replies_for_id == p.id {
+                                    "↳  REPLIES …"
+                                } else {
+                                    "↳  REPLIES"
+                                }
+                                v.col("detail_${p.id}", ui.Box { w: .Fill, gap: 16.0, pad: ui.Insets { left: 30.0, right: 30.0, top: 22.0, bottom: 34.0 }, style: detail_in_st }) { mut v =>
+                                    // kicker
+                                    v.row("d_kick", ui.Box { w: .Fill, justify: .SpaceBetween, align: .Center }) { mut v =>
+                                        v.row("d_kick_l", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                            v.text("d_idx", idx2(s.selected), kick_st)
+                                            v.text("d_of", "/ ${idx2(s.posts.len() - 1u64)}", kick_of_st)
+                                            v.text("d_mode", if s.use_latest { "FOLLOWING" } else { "FOR YOU" }, kick_mode_st)
+                                        }
+                                        v.text("d_ago", ago, time_st)
+                                    }
+                                    // rule with crimson lead
+                                    v.row("d_rule", ui.Box { w: .Fill, h: .Fixed(1.0) }) { mut v =>
+                                        v.rect("d_rule_lead", ui.Box { w: .Fixed(72.0), h: .Fixed(1.0), style: crimson_rule_st })
+                                        v.rect("d_rule_rest", ui.Box { w: .Fill, h: .Fixed(1.0), style: rule_st })
+                                    }
+                                    // byline
+                                    v.row("d_auth", ui.Box { w: .Fill, gap: 14.0, align: .Center }) { mut v =>
+                                        if !p.avatar_url.is_empty() && s.avatars.lookup(p.avatar_url) is .Some(img_id) && !img_id.is_none() {
+                                            v.image("dav", ui.Size { w: 56.0, h: 56.0 }, img_id)
+                                        } else {
+                                            v.row("dav", ui.Box { w: .Fixed(56.0), h: .Fixed(56.0), justify: .Center, align: .Center, style: avatar_big_st }) { mut v =>
+                                                v.text("dav_t", initials_of(p.handle), avatar_big_st)
+                                            }
+                                        }
+                                        v.col("d_names", ui.Box { w: .Hug, gap: 3.0, align: .Start }) { mut v =>
+                                            v.text("d_name", p.author_name, name_st)
+                                            v.row("d_sub", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                                v.text("d_handle", "@${p.handle}", handle_big_st)
+                                                v.text("d_dot", "·", time_st)
+                                                v.text("d_ts", clean_ts, time_st)
+                                            }
+                                        }
+                                    }
+                                    // body
+                                    if !p.text.is_empty() {
+                                        v.text("d_body", p.text, read_st)
+                                    }
+                                    // links
+                                    if !p.links.is_empty() {
+                                        v.col("d_links", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                            for li in 0..p.links.len() {
+                                                let url = p.links[li]
+                                                v.button_styled("link_${li}", "↗  ${url}", link_st, UiMsg.OpenLink(li))
+                                            }
+                                        }
+                                    }
+                                    // media
+                                    if !p.media_urls.is_empty() {
+                                        v.col("d_media", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                                            for mi in 0..p.media_urls.len() {
+                                                let murl = p.media_urls[mi]
+                                                if s.media_cache.lookup(murl) is .Some(me) && !me.id.is_none() {
+                                                    v.image("media_${mi}", ui.Size { w: me.w, h: me.h }, me.id)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // quote
+                                    if !p.quote_handle.is_empty() {
+                                        v.row("d_quote", ui.Box { w: .Fill, gap: 14.0, align: .Start }) { mut v =>
+                                            v.rect("d_quote_bar", ui.Box { w: .Fixed(2.0), h: .Fill, style: crimson_rule_st })
+                                            v.col("d_quote_c", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                                                v.row("d_quote_h", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                                    v.text("dq_a", p.quote_author, quote_a_st)
+                                                    v.text("dq_h", "@${p.quote_handle}", quote_h_st)
+                                                }
+                                                v.text("dq_t", p.quote_text, quote_t_st)
+                                            }
+                                        }
+                                    }
+                                    // actions
+                                    v.row("d_actions", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                                        v.button_styled("like_btn", "♥  ${fmt_count(p.likes)}", if is_liked { act_on_st } else { act_st }, UiMsg.LikeSelected)
+                                        v.button_styled("repost_btn", "↻  ${fmt_count(p.reposts)}", if is_reposted { act_on_st } else { act_st }, UiMsg.RepostSelected)
+                                        v.button_styled("rep_btn", rep_btn_lbl, act_st, UiMsg.ToggleReplies)
+                                        v.spacer("d_act_sp", .Fill, .Hug)
+                                        v.text("d_act_hint", "l like · t repost · e replies", hint_st)
+                                    }
+                                    // composer
+                                    v.row("reply_box", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                                        v.text("rb_prompt", "↳", rb_prompt_st)
+                                        v.field("reply_input", "write a reply…", s.reply_draft, ui.FieldSpec { style: field_st }) { move txt =>
+                                            UiMsg.ReplyChanged(move txt)
+                                        }
+                                        v.row("send_btn", ui.Box { w: .Fixed(40.0), h: .Fixed(38.0), justify: .Center, align: .Center, style: send_st }) { mut v =>
+                                            if s.fx_enabled {
+                                                v.canvas("drop_icon", ui.Size { w: 20.0, h: 22.0 }) { mut c, t =>
+                                                    paint_drop(mut c, t, true)
+                                                }
+                                            } else {
+                                                v.canvas_static("drop_icon_s", ui.Size { w: 20.0, h: 22.0 }) { mut c =>
+                                                    paint_drop(mut c, ui.Time.from_ns(0u64), false)
+                                                }
+                                            }
+                                        }
+                                        v.on_click(UiMsg.SendReply)
+                                    }
+                                    // replies (memoized across FX ticks & typing)
+                                    if s.show_replies && s.replies_for_id == p.id {
+                                        let rep_stamp = mix_stamp(mix_stamp(s.replies_rev, s.avatars_rev), s.now_sec)
+                                        if v.begin_memo("replies_list", rep_stamp) is .Some(rep_mg) {
+                                            v.row("r_head", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                                                v.text("r_title", "REPLIES", sec_st)
+                                                if s.replies_loaded {
+                                                    v.text("r_count", "${s.replies.len()}", r_count_st)
+                                                }
+                                                v.rect("r_rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: rule_st })
+                                            }
+                                            if s.replies_loading {
+                                                v.text("r_loading", "loading replies…", sub_txt)
+                                            } else if s.replies.is_empty() {
+                                                v.text("r_empty", "no replies yet — be the first", sub_txt)
+                                            } else {
+                                                let limit = if s.replies.len() > 12u64 { 12u64 } else { s.replies.len() }
+                                                for ri in 0..limit {
+                                                    let r = s.replies[ri]
+                                                    let r_ago = format_ago_from_sec(r.created_epoch_sec, now_sec)
+                                                    v.col("rep_${r.id}_${ri}", ui.Box { w: .Fill, gap: 6.0, style: rep_in_st }) { mut v =>
+                                                        v.row("rh_${ri}", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                                                            v.col("r_ix_${ri}", ui.Box { w: .Fixed(28.0), h: .Hug }) { mut v =>
+                                                                v.text("r_ix_t_${ri}", idx2(ri), idx_st)
+                                                            }
+                                                            if !r.avatar_url.is_empty() && s.avatars.lookup(r.avatar_url) is .Some(img_id) && !img_id.is_none() {
+                                                                v.image("rav_${ri}", ui.Size { w: 24.0, h: 24.0 }, img_id)
+                                                            } else {
+                                                                v.row("rav_${ri}", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), justify: .Center, align: .Center, style: avatar_sm_st }) { mut v =>
+                                                                    v.text("rav_t_${ri}", initials_of(r.handle), avatar_sm_st)
+                                                                }
+                                                            }
+                                                            v.text("rh_h_${ri}", "@${r.handle}", rep_handle_st)
+                                                            v.spacer("rh_sp_${ri}", .Fill, .Hug)
+                                                            v.text("rh_t_${ri}", r_ago, time_st)
+                                                        }
+                                                        v.row("rb_${ri}", ui.Box { w: .Fill, gap: 10.0, align: .Start }) { mut v =>
+                                                            v.spacer("rb_g_${ri}", .Fixed(62.0), .Hug)
+                                                            v.col("rb_c_${ri}", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                                                                v.text("rb_txt_${ri}", r.text, rep_text_st)
+                                                                v.text("rb_l_${ri}", "♥ ${fmt_count(r.likes)}", meta_st)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            v.end_memo(move rep_mg)
+                                        }
+                                    }
+                                }
+                            } else {
+                                v.col("d_none_wrap", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.all(30.0) }) { mut v =>
+                                    v.text("d_none", if s.loading_feed { "LOADING TIMELINE…" } else { "NO POST SELECTED" }, sec_st)
+                                    v.text("d_none_sub", if s.loading_feed { "fetching posts from X" } else { "press r to refresh the timeline" }, sub_txt)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ================= FOOTER =================
+            v.rect("ftr_rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: rule_st })
+            v.row("ftr", ui.Box { w: .Fill, h: .Fixed(36.0), align: .Center, justify: .SpaceBetween, style: ftr_st }) { mut v =>
+                v.row("ftr_l", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("f_slash", "//", key_lbl_st)
+                    v.text("f_status", if s.status.is_empty() { "ready" } else { s.status }, status_st)
+                }
+                v.row("ftr_keys", ui.Box { w: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                    if has_auth {
+                        v.text("k1", "j/k", key_st)
+                        v.text("k1l", "move", key_lbl_st)
+                        v.text("k2", "e", key_st)
+                        v.text("k2l", "replies", key_lbl_st)
+                        v.text("k3", "s", key_st)
+                        v.text("k3l", "sort", key_lbl_st)
+                        v.text("k4", "m", key_st)
+                        v.text("k4l", "more", key_lbl_st)
+                        v.text("k5", "r", key_st)
+                        v.text("k5l", "refresh", key_lbl_st)
+                        v.text("k6", "b", key_st)
+                        v.text("k6l", "fx", key_lbl_st)
+                        v.text("k7", "q", key_st)
+                        v.text("k7l", "quit", key_lbl_st)
+                    } else {
+                        v.text("k5", "r", key_st)
+                        v.text("k5l", "reload", key_lbl_st)
+                        v.text("k6", "b", key_st)
+                        v.text("k6l", "fx", key_lbl_st)
+                        v.text("k7", "q", key_st)
+                        v.text("k7l", "quit", key_lbl_st)
+                    }
+                }
+            }
+        }
+
+        // ================= SORT OVERLAY =================
+        if has_auth && s.sort_menu_open {
+            let dropdown_wrap_st = v.style(ui.Style.plain().with_pad(ui.Insets { left: 0.0, right: 22.0, top: 64.0, bottom: 0.0 }))
+            let dropdown_panel_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0c0c0e, 1.0)), border_w: 1.0, border: .Some(rule_hi), pad: ui.Insets.all(6.0), radius: 2.0, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45 })
+            let opt_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0c0c0e, 1.0)), hover_bg: .Some(crimson_tint), pressed_bg: .Some(crimson_deep), color: .Some(paper_dim), hover_color: .Some(paper), pressed_color: .Some(paper), font: ui.Font.sized(11.5, ui.FACE_BOLD), pad: ui.Insets.xy(10.0, 7.0), radius: 1.0 })
+            let opt_on_st = v.style(ui.Style { bg: .Some(crimson), hover_bg: .Some(crimson_hi), pressed_bg: .Some(crimson_deep), color: .Some(black), hover_color: .Some(black), pressed_color: .Some(black), font: ui.Font.sized(11.5, ui.FACE_BOLD), pad: ui.Insets.xy(10.0, 7.0), radius: 1.0 })
+            v.col("sort_overlay", ui.Box { w: .Fill, h: .Hug, align: .End, style: dropdown_wrap_st }) { mut v =>
+                v.col("sort_menu", ui.Box { w: .Fixed(150.0), gap: 2.0, style: dropdown_panel_st }) { mut v =>
+                    v.text("sort_cap", "SORT BY", key_lbl_st)
+                    v.button_box("opt_recent", "RECENT", .Fill, .Hug, if s.sort_latest { opt_on_st } else { opt_st }, UiMsg.SortRecent)
+                    v.button_box("opt_popular", "POPULAR", .Fill, .Hug, if !s.sort_latest { opt_on_st } else { opt_st }, UiMsg.SortPopular)
+                }
+            }
+        }
+
+        // ================= KEYS =================
+        if has_auth {
+            v.key(ui.KeyIn.Char { ch: 'j' }, ui.Mods {}, UiMsg.SelectNext)
+            v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods {}, UiMsg.SelectPrev)
+            v.key(ui.KeyIn.Down, ui.Mods {}, UiMsg.SelectNext)
+            v.key(ui.KeyIn.Up, ui.Mods {}, UiMsg.SelectPrev)
+            v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods {}, UiMsg.ToggleSortMenu)
+            v.key(ui.KeyIn.Char { ch: 'm' }, ui.Mods {}, UiMsg.LoadMore)
+            v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods {}, UiMsg.ToggleReplies)
+            v.key(ui.KeyIn.Char { ch: 'l' }, ui.Mods {}, UiMsg.LikeSelected)
+            v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods {}, UiMsg.RepostSelected)
+            v.key(ui.KeyIn.Enter, ui.Mods {}, UiMsg.ToggleReplies)
+        }
+        v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods {}, UiMsg.ToggleFx)
+        v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, UiMsg.Refresh)
+        v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods {}, UiMsg.Quit)
+    }
+}
+
+// ---------- queueing, eviction & retry helpers ----------
+
+fn queue_ui(mut s: UiState, move req: BgReq) {
+    s.pending_ui_reqs.push(move req)
+    s.pending_ui += 1u64
+}
+
+fn queue_img(mut s: UiState, move url: str, is_media: bool) {
+    let _ = s.img_inflight.insert(url.clone())
+    if is_media {
+        s.pending_img_reqs.push(BgReq.Media { url: move url })
+    } else {
+        s.pending_img_reqs.push(BgReq.Avatar { url: move url })
+    }
+    s.pending_img += 1u64
+}
+
+fn request_feed_load(mut s: UiState) {
+    let .Some(a) = s.auth else {
+        s.posts = []
+        s.post_caches = []
+        s.ticker_str = ""
+        s.ticker_rev += 1u64
+        s.bottom_cursor = ""
+        s.selected = 0u64
+        s.replies = []
+        s.replies_for_id = ""
+        s.replies_loaded = false
+        s.replies_loading = false
+        s.show_replies = false
+        s.loading_feed = false
+        s.posts_rev += 1u64
+        s.replies_rev += 1u64
+        s.ui_rev += 1u64
+        s.release_all_images = true
+        s.status = if s.auth_diag.is_empty() {
+            "no credentials found — add auth.json or export X_AUTH_TOKEN + X_CT0, then press r"
+        } else {
+            s.auth_diag.clone()
+        }
+        return
+    }
+    if s.use_latest && a.effective_latest_graphql_id().is_empty() {
+        s.status = "Add latest_graphql_id in auth.json (from Following tab in DevTools)"
+        return
+    }
+    s.feed_gen += 1u64
+    s.loading_feed = true
+    s.poll_inflight = false
+    s.load_more_inflight = false
+    s.status = if s.use_latest { "Loading FOLLOWING…" } else { "Loading FOR YOU…" }
+    queue_ui(mut s, BgReq.LoadFeed { auth: a.clone(), use_latest: s.use_latest, feed_gen: s.feed_gen })
+}
+
+fn can_fetch_img_url(s: UiState, is_loaded: bool, url: str) -> bool {
+    if url.is_empty() || is_loaded || s.img_inflight.contains(url) { return false }
+    if s.img_fails.lookup(url) is .Some(f) {
+        if f.count >= MAX_IMG_RETRIES || s.now_sec < f.retry_at {
+            return false
+        }
+    }
+    true
+}
+
+fn recompute_next_img_retry_sec(mut s: UiState) {
+    let soonest = 0u64
+    let entries = s.img_fails.entries()
+    for i in 0..entries.len() {
+        let (_, f) = entries[i]
+        if f.count < MAX_IMG_RETRIES && f.retry_at > s.now_sec {
+            if soonest == 0u64 || f.retry_at < soonest {
+                soonest = f.retry_at
+            }
+        }
+    }
+    s.next_img_retry_sec = soonest
+}
+
+fn advance_img_retry_timer(mut s: UiState) -> bool {
+    if s.next_img_retry_sec == 0u64 || s.now_sec < s.next_img_retry_sec {
+        return false
+    }
+    s.avatars_dirty = true
+    recompute_next_img_retry_sec(mut s)
+    true
+}
+
+fn record_img_fail(mut s: UiState, url: str) {
+    let prev = if s.img_fails.lookup(url) is .Some(f) { f.count } else { 0u64 }
+    let next_count = prev + 1u64
+    if s.img_fails.len() >= MAX_IMG_FAILS && !s.img_fails.contains(url) {
+        // Evict one oldest entry (preferring retryable over exhausted) instead of clearing all.
+        let entries = s.img_fails.entries()
+        let evict_key = ""
+        let evict_at = 0u64
+        let evict_exhausted = true
+        for i in 0..entries.len() {
+            let (k, f) = entries[i]
+            let is_ex = f.count >= MAX_IMG_RETRIES
+            let take = if evict_key.is_empty() {
+                true
+            } else if evict_exhausted && !is_ex {
+                true
+            } else if evict_exhausted == is_ex && f.retry_at < evict_at {
+                true
+            } else {
+                false
+            }
+            if take {
+                evict_key = k.clone()
+                evict_at = f.retry_at
+                evict_exhausted = is_ex
+            }
+        }
+        if !evict_key.is_empty() {
+            let _ = s.img_fails.remove(evict_key)
+        }
+    }
+    let retry_at = s.now_sec + IMG_RETRY_BACKOFF_SECS
+    s.img_fails.insert(url.clone(), ImgFail { count: next_count, retry_at: retry_at })
+    recompute_next_img_retry_sec(mut s)
+}
+
+fn clear_img_fail(mut s: UiState, url: str) {
+    if s.img_fails.remove(url).is_some() {
+        recompute_next_img_retry_sec(mut s)
+    }
+}
+
+fn compact_order_if_needed(mut order: Vec<str>, mut head: u64) {
+    if head >= 64u64 && head * 2u64 >= order.len() {
+        let kept: Vec<str> = []
+        for i in head..order.len() {
+            kept.push(order[i].clone())
+        }
+        order = kept
+        head = 0u64
+    }
+}
+
+fn collect_protected_avatar_urls(s: UiState) -> Set<str> {
+    let prot = Set.new<str>()
+    if s.selected < s.posts.len() {
+        let p = s.posts[s.selected]
+        if !p.avatar_url.is_empty() { let _ = prot.insert(p.avatar_url.clone()) }
+        if !p.quote_avatar.is_empty() { let _ = prot.insert(p.quote_avatar.clone()) }
+        if s.show_replies && s.replies_for_id == p.id {
+            for i in 0..s.replies.len() {
+                if !s.replies[i].avatar_url.is_empty() {
+                    let _ = prot.insert(s.replies[i].avatar_url.clone())
+                }
+            }
+        }
+    }
+    prot
+}
+
+fn collect_protected_media_urls(s: UiState) -> Set<str> {
+    let prot = Set.new<str>()
+    if s.selected < s.posts.len() {
+        let p = s.posts[s.selected]
+        for i in 0..p.media_urls.len() {
+            if !p.media_urls[i].is_empty() {
+                let _ = prot.insert(p.media_urls[i].clone())
+            }
+        }
+    }
+    prot
+}
+
+fn evict_avatars_to_fit(mut s: UiState, target_max: u64) -> Vec<ui.ImageId> {
+    let evicted: Vec<ui.ImageId> = []
+    if s.avatars.len() <= target_max { return evicted }
+    let prot = collect_protected_avatar_urls(s)
+    let avail = if s.avatar_order.len() > s.avatar_order_head { s.avatar_order.len() - s.avatar_order_head } else { 0u64 }
+    let steps = 0u64
+    while s.avatars.len() > target_max && s.avatar_order_head < s.avatar_order.len() && steps < avail {
+        let key = s.avatar_order[s.avatar_order_head].clone()
+        s.avatar_order_head += 1u64
+        steps += 1u64
+        if !s.avatars.contains(key) { continue }
+        if prot.contains(key) {
+            s.avatar_order.push(key)
+            continue
+        }
+        if s.avatars.remove(key) is .Some(old_id) && !old_id.is_none() {
+            evicted.push(old_id)
+        }
+    }
+    // Hard fallback if protected URLs alone exceed target_max.
+    while s.avatars.len() > target_max && s.avatar_order_head < s.avatar_order.len() {
+        let key = s.avatar_order[s.avatar_order_head].clone()
+        s.avatar_order_head += 1u64
+        if s.avatars.remove(key) is .Some(old_id) && !old_id.is_none() {
+            evicted.push(old_id)
+        }
+    }
+    compact_order_if_needed(mut s.avatar_order, mut s.avatar_order_head)
+    evicted
+}
+
+fn evict_media_to_fit(mut s: UiState, target_max: u64) -> Vec<ui.ImageId> {
+    let evicted: Vec<ui.ImageId> = []
+    if s.media_cache.len() <= target_max { return evicted }
+    let prot = collect_protected_media_urls(s)
+    let avail = if s.media_order.len() > s.media_order_head { s.media_order.len() - s.media_order_head } else { 0u64 }
+    let steps = 0u64
+    while s.media_cache.len() > target_max && s.media_order_head < s.media_order.len() && steps < avail {
+        let key = s.media_order[s.media_order_head].clone()
+        s.media_order_head += 1u64
+        steps += 1u64
+        if !s.media_cache.contains(key) { continue }
+        if prot.contains(key) {
+            s.media_order.push(key)
+            continue
+        }
+        if s.media_cache.remove(key) is .Some(old_me) && !old_me.id.is_none() {
+            evicted.push(old_me.id)
+        }
+    }
+    while s.media_cache.len() > target_max && s.media_order_head < s.media_order.len() {
+        let key = s.media_order[s.media_order_head].clone()
+        s.media_order_head += 1u64
+        if s.media_cache.remove(key) is .Some(old_me) && !old_me.id.is_none() {
+            evicted.push(old_me.id)
+        }
+    }
+    compact_order_if_needed(mut s.media_order, mut s.media_order_head)
+    evicted
+}
+
+fn queue_selected_media(mut s: UiState) {
+    if s.selected >= s.posts.len() { return }
+    let p = s.posts[s.selected]
+    for i in 0..p.media_urls.len() {
+        if s.pending_img >= MAX_IN_FLIGHT_IMG { return }
+        let murl = p.media_urls[i]
+        if can_fetch_img_url(s, s.media_cache.contains(murl), murl) {
+            queue_img(mut s, murl.clone(), true)
+        }
+    }
+}
+
+fn queue_next_avatars(mut s: UiState) {
+    if !s.avatars_dirty || s.pending_img >= MAX_IN_FLIGHT_IMG { return }
+    if s.selected < s.posts.len() {
+        let sp = s.posts[s.selected]
+        if can_fetch_img_url(s, s.avatars.contains(sp.avatar_url), sp.avatar_url) {
+            queue_img(mut s, sp.avatar_url.clone(), false)
+            if s.pending_img >= MAX_IN_FLIGHT_IMG { return }
+        }
+        if can_fetch_img_url(s, s.avatars.contains(sp.quote_avatar), sp.quote_avatar) {
+            queue_img(mut s, sp.quote_avatar.clone(), false)
+            if s.pending_img >= MAX_IN_FLIGHT_IMG { return }
+        }
+        if s.show_replies && s.replies_for_id == sp.id {
+            for i in 0..s.replies.len() {
+                let rurl = s.replies[i].avatar_url
+                if can_fetch_img_url(s, s.avatars.contains(rurl), rurl) {
+                    queue_img(mut s, rurl.clone(), false)
+                    if s.pending_img >= MAX_IN_FLIGHT_IMG { return }
+                }
+            }
+        }
+    }
+    for i in 0..s.posts.len() {
+        let p = s.posts[i]
+        if can_fetch_img_url(s, s.avatars.contains(p.quote_avatar), p.quote_avatar) {
+            queue_img(mut s, p.quote_avatar.clone(), false)
+            if s.pending_img >= MAX_IN_FLIGHT_IMG { return }
+        }
+        if can_fetch_img_url(s, s.avatars.contains(p.avatar_url), p.avatar_url) {
+            queue_img(mut s, p.avatar_url.clone(), false)
+            if s.pending_img >= MAX_IN_FLIGHT_IMG { return }
+        }
+    }
+    // Reached the end without saturating MAX_IN_FLIGHT_IMG; pause scanning until state changes.
+    s.avatars_dirty = false
+}
+
+fn load_replies_for_selected(mut s: UiState) {
+    if s.selected >= s.posts.len() { return }
+    let p = s.posts[s.selected]
+    if s.replies_for_id == p.id && s.replies_loaded {
+        s.show_replies = true
+        s.avatars_dirty = true
+        return
+    }
+    if s.replies_for_id == p.id && s.replies_loading {
+        s.show_replies = true
+        return
+    }
+    s.replies = []
+    s.replies_for_id = p.id.clone()
+    s.replies_loaded = false
+    s.replies_loading = true
+    s.show_replies = true
+    s.replies_rev += 1u64
+    s.status = "Loading replies…"
+    queue_ui(mut s, BgReq.Replies { post_id: p.id.clone() })
+}
+
+// ---------- state transition helpers (unit-testable) ----------
+
+fn apply_feed_page(mut s: UiState, use_latest: bool, page: TimelinePage) {
+    let seen = Set.new<str>()
+    let deduped: Vec<Post> = []
+    for i in 0..page.posts.len() {
+        let p = page.posts[i]
+        if p.id.is_empty() || !seen.contains(p.id) {
+            if !p.id.is_empty() { let _ = seen.insert(p.id.clone()) }
+            deduped.push(p.clone())
+        }
+    }
+    s.posts = deduped
+    s.bottom_cursor = page.bottom_cursor.clone()
+    sort_posts_in_place(mut s)
+    if s.posts.len() > MAX_POSTS_CAP {
+        s.posts.truncate(MAX_POSTS_CAP)
+    }
+    s.selected = 0u64
+    s.replies = []
+    s.replies_for_id = ""
+    s.replies_loaded = false
+    s.replies_loading = false
+    s.show_replies = false
+    s.loading_feed = false
+    if use_latest {
+        s.last_poll_sec = s.now_sec
+    }
+    s.status = if s.posts.is_empty() {
+        "X returned 0 posts (${if use_latest { "FOLLOWING" } else { "FOR YOU" }})"
+    } else {
+        ""
+    }
+    s.replies_rev += 1u64
+    s.avatars_dirty = true
+    rebuild_post_caches(mut s)
+    queue_selected_media(mut s)
+}
+
+fn apply_load_more_page(mut s: UiState, page: TimelinePage) -> u64 {
+    let seen = Set.new<str>()
+    for i in 0..s.posts.len() {
+        if !s.posts[i].id.is_empty() { let _ = seen.insert(s.posts[i].id.clone()) }
+    }
+    let sel_id = if s.selected < s.posts.len() { s.posts[s.selected].id.clone() } else { "" }
+    let added = 0u64
+    for i in 0..page.posts.len() {
+        let p = page.posts[i]
+        if p.id.is_empty() || !seen.contains(p.id) {
+            if !p.id.is_empty() { let _ = seen.insert(p.id.clone()) }
+            s.posts.push(p.clone())
+            added += 1u64
+        }
+    }
+    s.bottom_cursor = page.bottom_cursor.clone()
+    s.load_more_inflight = false
+    if added > 0u64 {
+        sort_posts_in_place(mut s)
+        restore_selection_by_id(mut s, sel_id)
+        s.avatars_dirty = true
+        rebuild_post_caches(mut s)
+        queue_selected_media(mut s)
+    }
+    s.status = "Loaded +${added} posts (total ${s.posts.len()})"
+    added
+}
+
+fn apply_poll_page(mut s: UiState, page: TimelinePage) -> u64 {
+    let seen = Set.new<str>()
+    for i in 0..s.posts.len() {
+        if !s.posts[i].id.is_empty() { let _ = seen.insert(s.posts[i].id.clone()) }
+    }
+    let sel_id = if s.selected < s.posts.len() { s.posts[s.selected].id.clone() } else { "" }
+    let added = 0u64
+    for i in 0..page.posts.len() {
+        let p = page.posts[i]
+        if p.id.is_empty() || !seen.contains(p.id) {
+            if !p.id.is_empty() { let _ = seen.insert(p.id.clone()) }
+            s.posts.push(p.clone())
+            added += 1u64
+        }
+    }
+    if added == 0u64 { return 0u64 }
+    sort_posts_in_place(mut s)
+    if s.posts.len() > MAX_POSTS_CAP {
+        s.posts.truncate(MAX_POSTS_CAP)
+    }
+    restore_selection_by_id(mut s, sel_id)
+    s.status = "+${added} new post(s) (FOLLOWING · AUTO)"
+    s.avatars_dirty = true
+    rebuild_post_caches(mut s)
+    queue_selected_media(mut s)
+    added
+}
+
+fn apply_sort(mut s: UiState, sort_latest: bool) {
+    let sel_id = if s.selected < s.posts.len() { s.posts[s.selected].id.clone() } else { "" }
+    s.sort_latest = sort_latest
+    s.sort_menu_open = false
+    sort_posts_in_place(mut s)
+    restore_selection_by_id(mut s, sel_id)
+    if s.selected >= s.posts.len() || s.posts[s.selected].id != s.replies_for_id {
+        s.show_replies = false
+    }
+    s.status = ""
+    s.avatars_dirty = true
+    rebuild_post_caches(mut s)
+    queue_selected_media(mut s)
+}
+
+fn apply_bg_res_non_image(mut s: UiState, move res: BgRes) -> bool {
+    match move res {
+        .LoadFeedOk { feed_gen, use_latest, page } => {
+            if feed_gen != s.feed_gen || use_latest != s.use_latest { return false }
+            apply_feed_page(mut s, use_latest, page)
+            true
+        }
+        .LoadFeedErr { feed_gen, err } => {
+            if feed_gen != s.feed_gen { return false }
+            s.loading_feed = false
+            s.status = err
+            true
+        }
+        .PollOk { feed_gen, page } => {
+            if feed_gen != s.feed_gen || !s.use_latest { return false }
+            s.poll_inflight = false
+            apply_poll_page(mut s, page) > 0u64
+        }
+        .PollDone { feed_gen } => {
+            if feed_gen == s.feed_gen { s.poll_inflight = false }
+            false
+        }
+        .LoadMoreOk { feed_gen, use_latest, page } => {
+            if feed_gen != s.feed_gen || use_latest != s.use_latest { return false }
+            let _ = apply_load_more_page(mut s, page)
+            true
+        }
+        .LoadMoreErr { feed_gen } => {
+            if feed_gen != s.feed_gen { return false }
+            s.load_more_inflight = false
+            s.status = "Failed to load next page"
+            true
+        }
+        .Replies { post_id, posts } => {
+            if s.replies_for_id == post_id {
+                s.replies = posts
+                s.replies_loaded = true
+                s.replies_loading = false
+                s.replies_rev += 1u64
+                s.avatars_dirty = true
+                if s.selected < s.posts.len() && s.posts[s.selected].id == post_id {
+                    s.show_replies = true
+                    s.status = ""
+                    return true
+                }
+            }
+            false
+        }
+        .RepliesErr { post_id } => {
+            if s.replies_for_id == post_id {
+                s.replies_for_id = ""
+                s.replies_loaded = false
+                s.replies_loading = false
+                s.replies = []
+                s.replies_rev += 1u64
+                if s.selected < s.posts.len() && s.posts[s.selected].id == post_id {
+                    s.status = "Failed to load replies (press e to retry)"
+                    return true
+                }
+            }
+            false
+        }
+        .LikeDone { post_id, ok, err } => {
+            let _ = s.like_inflight.remove(post_id)
+            if ok {
+                let is_new = s.liked_ids.insert(post_id.clone())
+                if is_new {
+                    if find_post_index_by_id(s.posts, post_id) is .Some(ix) {
+                        s.posts[ix].likes += 1u64
+                        if ix < s.post_caches.len() {
+                            s.post_caches[ix].likes_lbl = "♥ ${fmt_count(s.posts[ix].likes)}"
+                        }
+                        s.posts_rev += 1u64
+                    }
+                }
+                s.status = "Liked"
+            } else {
+                s.status = "Like failed: ${err}"
+            }
+            true
+        }
+        .RepostDone { post_id, ok, err } => {
+            let _ = s.repost_inflight.remove(post_id)
+            if ok {
+                let is_new = s.reposted_ids.insert(post_id.clone())
+                if is_new {
+                    if find_post_index_by_id(s.posts, post_id) is .Some(ix) {
+                        s.posts[ix].reposts += 1u64
+                        if ix < s.post_caches.len() {
+                            s.post_caches[ix].reposts_lbl = "↻ ${fmt_count(s.posts[ix].reposts)}"
+                        }
+                        s.posts_rev += 1u64
+                    }
+                }
+                s.status = "Reposted"
+            } else {
+                s.status = "Repost failed: ${err}"
+            }
+            true
+        }
+        .ReplyDone { post_id, text, ok, err } => {
+            s.reply_sending = false
+            if ok {
+                // Only append optimistically when real replies for this post are already loaded;
+                // otherwise leave replies_loaded=false so opening replies fetches the real thread.
+                if s.replies_for_id == post_id && s.replies_loaded {
+                    s.replies.push(Post {
+                        id: "local",
+                        author_name: "You",
+                        handle: "you",
+                        avatar_url: "",
+                        text: text,
+                        links: [],
+                        media_urls: [],
+                        quote_author: "",
+                        quote_handle: "",
+                        quote_text: "",
+                        quote_avatar: "",
+                        created_at: "just now",
+                        likes: 0u64,
+                        reposts: 0u64,
+                        id_num: 0u64,
+                        created_epoch_sec: .Some(s.now_sec),
+                        created_at_short: "just now",
+                    })
+                    s.replies_rev += 1u64
+                    if s.selected < s.posts.len() && s.posts[s.selected].id == post_id {
+                        s.show_replies = true
+                    }
+                }
+                s.status = "Reply sent"
+            } else {
+                if s.reply_draft.is_empty() {
+                    s.reply_draft = text
+                }
+                s.status = "Reply failed: ${err}"
+            }
+            true
+        }
+        .OpenLinkDone { url, ok, err } => {
+            s.status = if ok { "Opened ${url}" } else { "Open failed: ${err}" }
+            true
+        }
+        .Avatar { .. } => false,
+        .Media { .. } => false,
+    }
+}
+
+fn ui_on(mut s: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) needs { std.sys.Env, std.sys.Fs } {
+    s.ui_rev += 1u64
+    match move msg {
+        .Select(i) => {
+            if i < s.posts.len() {
+                s.selected = i
+                s.avatars_dirty = true
+                load_replies_for_selected(mut s)
+                queue_selected_media(mut s)
+            }
+        }
+        .SelectNext => {
+            if s.selected + 1u64 < s.posts.len() {
+                s.selected += 1u64
+                s.show_replies = false
+                s.avatars_dirty = true
+                queue_selected_media(mut s)
+            }
+        }
+        .SelectPrev => {
+            if s.selected > 0u64 {
+                s.selected -= 1u64
+                s.show_replies = false
+                s.avatars_dirty = true
+                queue_selected_media(mut s)
+            }
+        }
+        .ToggleReplies => {
+            if s.selected < s.posts.len() {
+                let p = s.posts[s.selected]
+                if s.show_replies && s.replies_for_id == p.id {
+                    s.show_replies = false
+                    s.status = "Collapsed replies"
+                } else {
+                    load_replies_for_selected(mut s)
+                }
+            }
+        }
+        .LikeSelected => {
+            if s.selected < s.posts.len() {
+                let .Some(a) = s.auth else {
+                    s.status = "Add auth.json to like posts"
+                    return
+                }
+                let pid = s.posts[s.selected].id.clone()
+                if s.liked_ids.contains(pid) {
+                    s.status = "Already liked"
+                    return
+                }
+                if s.like_inflight.contains(pid) {
+                    s.status = "Like pending…"
+                    return
+                }
+                let _ = s.like_inflight.insert(pid.clone())
+                s.status = "Liking…"
+                queue_ui(mut s, BgReq.Like { auth: a.clone(), post_id: pid })
+            }
+        }
+        .RepostSelected => {
+            if s.selected < s.posts.len() {
+                let .Some(a) = s.auth else {
+                    s.status = "Add auth.json to repost"
+                    return
+                }
+                let pid = s.posts[s.selected].id.clone()
+                if s.reposted_ids.contains(pid) {
+                    s.status = "Already reposted"
+                    return
+                }
+                if s.repost_inflight.contains(pid) {
+                    s.status = "Repost pending…"
+                    return
+                }
+                let _ = s.repost_inflight.insert(pid.clone())
+                s.status = "Reposting…"
+                queue_ui(mut s, BgReq.Repost { auth: a.clone(), post_id: pid })
+            }
+        }
+        .ReplyChanged(txt) => {
+            s.reply_draft = move txt
+        }
+        .SendReply => {
+            if s.reply_sending {
+                s.status = "Reply already sending…"
+                return
+            }
+            let trimmed = s.reply_draft.trim()
+            if trimmed.is_empty() {
+                s.status = "Type a reply first"
+                return
+            }
+            let .Some(a) = s.auth else {
+                s.status = "Add auth.json to reply"
+                return
+            }
+            if s.selected < s.posts.len() {
+                let pid = s.posts[s.selected].id.clone()
+                s.reply_sending = true
+                s.reply_draft = ""
+                s.status = "Sending reply…"
+                queue_ui(mut s, BgReq.Reply { auth: a.clone(), post_id: pid, text: trimmed })
+            }
+        }
+        .OpenLink(li) => {
+            if s.selected < s.posts.len() {
+                let p = s.posts[s.selected]
+                if li < p.links.len() {
+                    let url = p.links[li]
+                    if is_safe_http_url(url) {
+                        s.status = "Opening link…"
+                        queue_ui(mut s, BgReq.OpenLink { url: url.clone() })
+                    } else {
+                        s.status = "Blocked unsafe URL"
+                    }
+                }
+            }
+        }
+        .TabForYou => {
+            if !s.use_latest && !s.posts.is_empty() && !s.loading_feed {
+                s.sort_menu_open = false
+                return
+            }
+            s.use_latest = false
+            s.sort_menu_open = false
+            request_feed_load(mut s)
+        }
+        .TabFollowing => {
+            if s.use_latest && !s.posts.is_empty() && !s.loading_feed {
+                s.sort_menu_open = false
+                return
+            }
+            s.use_latest = true
+            s.sort_menu_open = false
+            request_feed_load(mut s)
+        }
+        .ToggleSortMenu => {
+            s.sort_menu_open = !s.sort_menu_open
+        }
+        .SortRecent => {
+            apply_sort(mut s, true)
+        }
+        .SortPopular => {
+            apply_sort(mut s, false)
+        }
+        .ToggleFx => {
+            s.fx_enabled = !s.fx_enabled
+        }
+        .LoadMore => {
+            if s.load_more_inflight {
+                s.status = "Already loading more…"
+            } else if s.bottom_cursor.is_empty() {
+                s.status = "No next-page cursor available"
+            } else if s.auth is .Some(a) {
+                s.load_more_inflight = true
+                s.status = "Loading more posts…"
+                queue_ui(mut s, BgReq.LoadMore {
+                    auth: a.clone(),
+                    cursor: s.bottom_cursor.clone(),
+                    use_latest: s.use_latest,
+                    feed_gen: s.feed_gen,
+                })
+            }
+        }
+        .Refresh => {
+            let (new_auth, diag) = load_auth_with_diag()
+            s.auth = new_auth
+            s.auth_diag = diag
+            request_feed_load(mut s)
+        }
+        .Quit => {
+            cmds.quit()
+        }
+    }
+}
+
+// ---------- background workers (separate priority lanes) ----------
+
+fn ui_worker(req_ch: std.sync.Channel<BgReq>, move res_sink: std.sync.Sink<BgRes>) needs { http.Client, std.sys.Process } {
+    loop {
+        let .Ok(req) = try std.sync.Channel.recv(req_ch) else { break }
+        match move req {
+            .LoadFeed { auth, use_latest, feed_gen } => {
+                let res: Option<TimelinePage> = try fetch_home_timeline_page(auth, 20u64, "", use_latest)
+                if res is .Some(page) {
+                    let _ = res_sink.try_send(BgRes.LoadFeedOk { feed_gen: feed_gen, use_latest: use_latest, page: page })
+                } else {
+                    let _ = res_sink.try_send(BgRes.LoadFeedErr { feed_gen: feed_gen, err: "X timeline request failed" })
+                }
+            }
+            .PollFollowing { auth, feed_gen } => {
+                let res: Option<TimelinePage> = try fetch_home_timeline_page(auth, 20u64, "", true)
+                if res is .Some(page) {
+                    let _ = res_sink.try_send(BgRes.PollOk { feed_gen: feed_gen, page: page })
+                } else {
+                    let _ = res_sink.try_send(BgRes.PollDone { feed_gen: feed_gen })
+                }
+            }
+            .LoadMore { auth, cursor, use_latest, feed_gen } => {
+                let res: Option<TimelinePage> = try fetch_home_timeline_page(auth, 20u64, cursor, use_latest)
+                if res is .Some(page) {
+                    let _ = res_sink.try_send(BgRes.LoadMoreOk { feed_gen: feed_gen, use_latest: use_latest, page: page })
+                } else {
+                    let _ = res_sink.try_send(BgRes.LoadMoreErr { feed_gen: feed_gen })
+                }
+            }
+            .Replies { post_id } => {
+                let res: Option<Vec<Post>> = try fetch_replies(post_id)
+                if res is .Some(posts) {
+                    let _ = res_sink.try_send(BgRes.Replies { post_id: post_id, posts: posts })
+                } else {
+                    let _ = res_sink.try_send(BgRes.RepliesErr { post_id: post_id })
+                }
+            }
+            .Like { auth, post_id } => {
+                let (ok, err) = like_post(auth, post_id)
+                let _ = res_sink.try_send(BgRes.LikeDone { post_id: post_id, ok: ok, err: err })
+            }
+            .Repost { auth, post_id } => {
+                let (ok, err) = repost_post(auth, post_id)
+                let _ = res_sink.try_send(BgRes.RepostDone { post_id: post_id, ok: ok, err: err })
+            }
+            .Reply { auth, post_id, text } => {
+                let (ok, err) = reply_to_post(auth, post_id, text)
+                let _ = res_sink.try_send(BgRes.ReplyDone { post_id: post_id, text: text, ok: ok, err: err })
+            }
+            .OpenLink { url } => {
+                let (ok, err) = open_url_in_browser(url)
+                let _ = res_sink.try_send(BgRes.OpenLinkDone { url: url, ok: ok, err: err })
+            }
+            .Avatar { .. } => {}
+            .Media { .. } => {}
+        }
+    }
+    std.sync.Sink.release(move res_sink)
+}
+
+fn img_worker(req_ch: std.sync.Channel<BgReq>, move res_sink: std.sync.Sink<BgRes>) needs { http.Client } {
+    loop {
+        let .Ok(req) = try std.sync.Channel.recv(req_ch) else { break }
+        match move req {
+            .Avatar { url } => {
+                let img: Option<image.Image> = try fetch_avatar_image(url)
+                let _ = res_sink.try_send(BgRes.Avatar { url: url, img: img })
+            }
+            .Media { url } => {
+                let img: Option<image.Image> = try fetch_media_image(url)
+                let _ = res_sink.try_send(BgRes.Media { url: url, img: img })
+            }
+            .LoadFeed { .. } => {}
+            .PollFollowing { .. } => {}
+            .LoadMore { .. } => {}
+            .Replies { .. } => {}
+            .Like { .. } => {}
+            .Repost { .. } => {}
+            .Reply { .. } => {}
+            .OpenLink { .. } => {}
+        }
+    }
+    std.sync.Sink.release(move res_sink)
+}
+
+fn release_image_ids(mut r: ui.app.Runner<ui.app.Main, UiMsg>, ids: Vec<ui.ImageId>) needs { ui.WindowHost } {
+    if ids.is_empty() { return }
+    let _ = r.with_window(ui.app.MAIN) { mut sh =>
+        for i in 0..ids.len() {
+            if !ids[i].is_none() {
+                sh.release_image(ids[i])
+            }
+        }
+    }
+}
+
+fn release_all_cached_images(mut r: ui.app.Runner<ui.app.Main, UiMsg>, mut s: UiState) needs { ui.WindowHost } {
+    let ids = evict_avatars_to_fit(mut s, 0u64)
+    let mids = evict_media_to_fit(mut s, 0u64)
+    for i in 0..mids.len() {
+        ids.push(mids[i])
+    }
+    s.avatar_order.clear()
+    s.avatar_order_head = 0u64
+    s.media_order.clear()
+    s.media_order_head = 0u64
+    s.avatars_rev += 1u64
+    s.release_all_images = false
+    release_image_ids(mut r, ids)
+}
+
+fn pop_front_req(mut q: Vec<BgReq>) -> Option<BgReq> {
+    if q.is_empty() { return .None }
+    try { Option<BgReq>.Some(q.remove(0u64)?) } catch { std.NotFound {} => .None }
+}
+
+fn flush_pending_reqs(mut s: UiState, ui_sink: std.sync.Sink<BgReq>, img_sink: std.sync.Sink<BgReq>) {
+    // FIFO drain preserving exact enqueue order across both priority lanes.
+    while pop_front_req(mut s.pending_ui_reqs) is .Some(req) {
+        let _ = ui_sink.try_send(move req)
+    }
+    while pop_front_req(mut s.pending_img_reqs) is .Some(req) {
+        let _ = img_sink.try_send(move req)
+    }
+}
+
+fn drain_bg_results(mut r: ui.app.Runner<ui.app.Main, UiMsg>, mut s: UiState, res_ch: std.sync.Channel<BgRes>) -> bool needs { ui.WindowHost } {
+    let changed = false
+    loop {
+        let .Ok(res) = std.sync.Channel.try_recv(res_ch) else { break }
+        match move res {
+            .Avatar { url, img } => {
+                if s.pending_img > 0u64 { s.pending_img -= 1u64 }
+                let _ = s.img_inflight.remove(url)
+                if s.auth is .None { continue }
+                s.avatars_dirty = true
+                if img is .Some(im) {
+                    let uploaded = ui.ImageId.none()
+                    let target_max = if MAX_AVATAR_CACHE > 0u64 { MAX_AVATAR_CACHE - 1u64 } else { 0u64 }
+                    let evicted = if s.avatars.contains(url) {
+                        let empty: Vec<ui.ImageId> = []
+                        empty
+                    } else {
+                        evict_avatars_to_fit(mut s, target_max)
+                    }
+                    let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                        for ei in 0..evicted.len() {
+                            sh.release_image(evicted[ei])
+                        }
+                        if s.avatars.lookup(url) is .Some(prev_id) && !prev_id.is_none() {
+                            uploaded = sh.replace_image(prev_id, im.pixels.view_of(), im.w.to_u64(), im.h.to_u64())
+                        } else {
+                            uploaded = sh.upload_image(im.pixels.view_of(), im.w.to_u64(), im.h.to_u64())
+                        }
+                    }
+                    if !evicted.is_empty() {
+                        s.avatars_rev += 1u64
+                        changed = true
+                    }
+                    if !uploaded.is_none() {
+                        let was_present = s.avatars.contains(url)
+                        s.avatars.insert(url.clone(), uploaded)
+                        if !was_present { s.avatar_order.push(url.clone()) }
+                        clear_img_fail(mut s, url)
+                        s.avatars_rev += 1u64
+                        changed = true
+                    } else {
+                        record_img_fail(mut s, url)
+                    }
+                } else {
+                    record_img_fail(mut s, url)
+                }
+            }
+            .Media { url, img } => {
+                if s.pending_img > 0u64 { s.pending_img -= 1u64 }
+                let _ = s.img_inflight.remove(url)
+                if s.auth is .None { continue }
+                if img is .Some(im) {
+                    let uploaded = ui.ImageId.none()
+                    let target_max = if MAX_MEDIA_CACHE > 0u64 { MAX_MEDIA_CACHE - 1u64 } else { 0u64 }
+                    let evicted = if s.media_cache.contains(url) {
+                        let empty: Vec<ui.ImageId> = []
+                        empty
+                    } else {
+                        evict_media_to_fit(mut s, target_max)
+                    }
+                    let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                        for ei in 0..evicted.len() {
+                            sh.release_image(evicted[ei])
+                        }
+                        if s.media_cache.lookup(url) is .Some(prev_me) && !prev_me.id.is_none() {
+                            uploaded = sh.replace_image(prev_me.id, im.pixels.view_of(), im.w.to_u64(), im.h.to_u64())
+                        } else {
+                            uploaded = sh.upload_image(im.pixels.view_of(), im.w.to_u64(), im.h.to_u64())
+                        }
+                    }
+                    if !evicted.is_empty() {
+                        s.avatars_rev += 1u64
+                        changed = true
+                    }
+                    if !uploaded.is_none() {
+                        let iw = im.w.to_f32()
+                        let ih = im.h.to_f32()
+                        let scale = if iw > MAX_MEDIA_WIDTH && iw > 0.0 { MAX_MEDIA_WIDTH / iw } else { 1.0 }
+                        let was_present = s.media_cache.contains(url)
+                        s.media_cache.insert(url.clone(), MediaEntry { id: uploaded, w: iw * scale, h: ih * scale })
+                        if !was_present { s.media_order.push(url.clone()) }
+                        clear_img_fail(mut s, url)
+                        s.avatars_rev += 1u64
+                        changed = true
+                    } else {
+                        record_img_fail(mut s, url)
+                    }
+                } else {
+                    record_img_fail(mut s, url)
+                }
+            }
+            other => {
+                if s.pending_ui > 0u64 { s.pending_ui -= 1u64 }
+                if apply_bg_res_non_image(mut s, move other) {
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}
+
+pub fn run_gui(auth: Option<XAuth>) -> u8 needs { ui.WindowHost, http.Client, std.sys.Clock, std.sys.Process, std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    let ui_req_ch = std.sync.Channel.unbounded<BgReq>()
+    let img_req_ch = std.sync.Channel.unbounded<BgReq>()
+    let res_ch = std.sync.Channel.unbounded<BgRes>()
+    let ui_req_sink = ui_req_ch.sink()
+    let img_req_sink = img_req_ch.sink()
+
+    let init_diag = if auth is .None {
+        let (_, diag) = load_auth_with_diag()
+        diag
+    } else {
+        ""
+    }
+    let init_sec = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    let state = new_ui_state(auth, init_diag, init_sec)
+    // Open window immediately and fetch initial feed on ui_worker (zero startup freeze).
+    request_feed_load(mut state)
+
+    scope {
+        let w_ui = fork { ui_worker(ui_req_ch, res_ch.sink()) }
+        let w_img = fork { img_worker(img_req_ch, res_ch.sink()) }
+        let r = ui.app.Runner.open<ui.app.Main, UiMsg>()
+        defer r.close()
+        r.set_idle_wait_ms(if auth is .Some(_) { 16u64 } else { 1000u64 })
+        r.font(ui.FACE_REGULAR, "fonts/openmono-kinky-400.ttf")
+        r.font(ui.FACE_MONO, "fonts/openmono-kinky-400.ttf")
+        r.font(ui.FACE_BOLD, "fonts/openmono-brand-700.ttf")
+        r.font(ui.FACE_USER, "fonts/anton.ttf")
+        while r.next(
+            mut state,
+            { _, mut sh => sh.window(ui.app.MAIN, "BX", 1120.0, 740.0) },
+            { _, s, mut v => ui_draw(s, mut v) },
+            { mut s, move msg, mut cmds => ui_on(mut s, move msg, mut cmds) },
+        ) {
+            let cur_sec = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+            let need_redraw = cur_sec != state.now_sec
+            if need_redraw {
+                state.now_sec = cur_sec
+                refresh_ago_caches(mut state)
+                let _ = advance_img_retry_timer(mut state)
+            }
+
+            if state.release_all_images {
+                release_all_cached_images(mut r, mut state)
+            }
+
+            // Non-blocking auto-poll on ui_worker every AUTO_POLL_SECS when viewing Following.
+            if state.use_latest && !state.poll_inflight && !state.loading_feed && cur_sec >= state.last_poll_sec + AUTO_POLL_SECS {
+                if state.auth is .Some(a) && !a.effective_latest_graphql_id().is_empty() {
+                    state.last_poll_sec = cur_sec
+                    state.poll_inflight = true
+                    queue_ui(mut state, BgReq.PollFollowing { auth: a.clone(), feed_gen: state.feed_gen })
+                }
+            }
+
+            queue_next_avatars(mut state)
+            queue_selected_media(mut state)
+            flush_pending_reqs(mut state, ui_req_sink, img_req_sink)
+
+            let got_bg = drain_bg_results(mut r, mut state, res_ch)
+            if got_bg { state.ui_rev += 1u64 }
+
+            let has_auth = state.auth is .Some(_)
+            let live_fx = has_auth && state.fx_enabled
+            let has_pending = state.pending_ui > 0u64 || state.pending_img > 0u64
+            r.set_idle_wait_ms(if live_fx || has_pending { 16u64 } else { 1000u64 })
+            if need_redraw || got_bg || live_fx { r.invalidate(ui.app.MAIN) }
+        }
+        std.sync.Channel.close(ui_req_ch)
+        std.sync.Channel.close(img_req_ch)
+        let _ = w_ui.join()
+        let _ = w_img.join()
+    }
+    std.sync.Sink.release(move ui_req_sink)
+    std.sync.Sink.release(move img_req_sink)
+    std.sync.Channel.release(ui_req_ch)
+    std.sync.Channel.release(img_req_ch)
+    std.sync.Channel.release(res_ch)
+    0u8
+}
+
+// ---------- tests ----------
+
+priv fn mk_test_post(id: str, handle: str, avatar_url: str, likes: u64, text: str) -> Post {
+    let parsed_id: Option<u64> = try std.num.parse_u64(id)
+    Post {
+        id: id.clone(),
+        author_name: handle.clone(),
+        handle: handle.clone(),
+        avatar_url: avatar_url.clone(),
+        text: text.clone(),
+        links: [],
+        media_urls: [],
+        quote_author: "",
+        quote_handle: "",
+        quote_text: "",
+        quote_avatar: "",
+        created_at: "Fri Dec 25 00:09:45 +0000 2026",
+        likes: likes,
+        reposts: 0u64,
+        id_num: parsed_id ?? 0u64,
+        created_epoch_sec: snowflake_secs(id),
+        created_at_short: "Fri Dec 25 · 00:09:45",
+    }
+}
+
+test "helpers: index, counts, clock, preview clip" {
+    assert idx2(0u64) == "01"
+    assert idx2(9u64) == "10"
+    assert fmt_count(7u64) == "7"
+    assert fmt_count(1200u64) == "1.2k"
+    assert fmt_count(12345u64) == "12k"
+    assert clock_hms(3661u64) == "01:01:01"
+    assert clip_text_chars("hello world", 5u64) == "hello…"
+    assert clip_text_chars("short", 20u64) == "short"
+}
+
+test "stale feed_gen responses are dropped" {
+    let s = new_ui_state(.None, "", 1000u64)
+    s.feed_gen = 2u64
+    s.use_latest = true
+    let stale_page = TimelinePage { posts: [mk_test_post("10", "old", "", 1u64, "stale")], bottom_cursor: "c1" }
+    let changed = apply_bg_res_non_image(mut s, BgRes.LoadFeedOk { feed_gen: 1u64, use_latest: true, page: stale_page })
+    assert !changed
+    assert s.posts.is_empty()
+
+    let fresh_page = TimelinePage { posts: [mk_test_post("20", "new", "", 2u64, "fresh")], bottom_cursor: "c2" }
+    let changed2 = apply_bg_res_non_image(mut s, BgRes.LoadFeedOk { feed_gen: 2u64, use_latest: true, page: fresh_page })
+    assert changed2
+    assert s.posts.len() == 1u64
+    assert s.posts[0].id == "20"
+}
+
+test "RepliesErr clears lock and allows retry" {
+    let s = new_ui_state(.None, "", 1000u64)
+    apply_feed_page(mut s, true, TimelinePage { posts: [mk_test_post("100", "alice", "", 1u64, "hi")], bottom_cursor: "" })
+    load_replies_for_selected(mut s)
+    assert s.replies_loading
+    assert s.replies_for_id == "100"
+    assert s.pending_ui_reqs.len() == 1u64
+
+    let _ = apply_bg_res_non_image(mut s, BgRes.RepliesErr { post_id: "100" })
+    assert s.replies_for_id == ""
+    assert !s.replies_loaded
+    assert !s.replies_loading
+
+    load_replies_for_selected(mut s)
+    assert s.pending_ui_reqs.len() == 2u64
+    assert s.replies_loading
+}
+
+test "optimistic ReplyDone does not block fetching real replies" {
+    let s = new_ui_state(.None, "", 1000u64)
+    apply_feed_page(mut s, true, TimelinePage { posts: [mk_test_post("100", "alice", "", 1u64, "hi")], bottom_cursor: "" })
+    let _ = apply_bg_res_non_image(mut s, BgRes.ReplyDone { post_id: "100", text: "nice!", ok: true, err: "" })
+    assert !s.replies_loaded
+    assert s.replies_for_id == ""
+
+    // Opening replies still queues a real fetch.
+    load_replies_for_selected(mut s)
+    assert s.pending_ui_reqs.len() == 1u64
+    let _ = apply_bg_res_non_image(mut s, BgRes.Replies { post_id: "100", posts: [mk_test_post("101", "bob", "", 0u64, "real reply")] })
+    assert s.replies_loaded
+    assert s.replies.len() == 1u64
+
+    // Once real replies are loaded, ReplyDone appends optimistically.
+    let _ = apply_bg_res_non_image(mut s, BgRes.ReplyDone { post_id: "100", text: "second!", ok: true, err: "" })
+    assert s.replies.len() == 2u64
+    assert s.replies[1].text == "second!"
+}
+
+test "LoadMore deduplicates posts and preserves selected ID" {
+    let s = new_ui_state(.None, "", 1000u64)
+    apply_feed_page(mut s, true, TimelinePage {
+        posts: [
+            mk_test_post("200", "b", "", 5u64, "newer"),
+            mk_test_post("100", "a", "", 1u64, "older"),
+        ],
+        bottom_cursor: "cur1",
+    })
+    s.selected = 1u64 // post "100"
+    let added = apply_load_more_page(mut s, TimelinePage {
+        posts: [
+            mk_test_post("200", "b", "", 5u64, "dup"),
+            mk_test_post("300", "c", "", 9u64, "newest"),
+        ],
+        bottom_cursor: "cur2",
+    })
+    assert added == 1u64
+    assert s.posts.len() == 3u64
+    assert s.posts[s.selected].id == "100"
+    assert s.bottom_cursor == "cur2"
+}
+
+test "avatar eviction protects selected post and respects cap" {
+    let s = new_ui_state(.None, "", 1000u64)
+    apply_feed_page(mut s, true, TimelinePage {
+        posts: [mk_test_post("1", "a", "https://pbs.twimg.com/a.png", 1u64, "hi")],
+        bottom_cursor: "",
+    })
+    s.avatars.insert("https://pbs.twimg.com/a.png", ui.ImageId { raw: 1u32 })
+    s.avatar_order.push("https://pbs.twimg.com/a.png")
+    s.avatars.insert("https://pbs.twimg.com/b.png", ui.ImageId { raw: 2u32 })
+    s.avatar_order.push("https://pbs.twimg.com/b.png")
+    s.avatars.insert("https://pbs.twimg.com/c.png", ui.ImageId { raw: 3u32 })
+    s.avatar_order.push("https://pbs.twimg.com/c.png")
+
+    let evicted = evict_avatars_to_fit(mut s, 2u64)
+    assert evicted.len() == 1u64
+    assert evicted[0].raw == 2u32
+    assert s.avatars.contains("https://pbs.twimg.com/a.png")
+    assert !s.avatars.contains("https://pbs.twimg.com/b.png")
+    assert s.avatars.contains("https://pbs.twimg.com/c.png")
+}
+
+test "img retry backoff allows retry after cooldown and caps retries" {
+    let s = new_ui_state(.None, "", 1000u64)
+    let u = "https://pbs.twimg.com/x.png"
+    assert can_fetch_img_url(s, false, u)
+    record_img_fail(mut s, u)
+    assert !can_fetch_img_url(s, false, u)
+    s.now_sec = 1000u64 + IMG_RETRY_BACKOFF_SECS
+    assert can_fetch_img_url(s, false, u)
+    record_img_fail(mut s, u)
+    s.now_sec = 2000u64
+    assert !can_fetch_img_url(s, false, u)
+}
+
+test "FIFO flush preserves queue ordering and priority separation" {
+    let s = new_ui_state(.None, "", 1000u64)
+    queue_ui(mut s, BgReq.Replies { post_id: "1" })
+    queue_ui(mut s, BgReq.Replies { post_id: "2" })
+    queue_img(mut s, "https://pbs.twimg.com/a.png", false)
+    let ui_ch = std.sync.Channel.unbounded<BgReq>()
+    let img_ch = std.sync.Channel.unbounded<BgReq>()
+    let ui_sink = ui_ch.sink()
+    let img_sink = img_ch.sink()
+    flush_pending_reqs(mut s, ui_sink, img_sink)
+
+    let .Ok(first) = std.sync.Channel.try_recv(ui_ch) else { assert false }
+    let first_ok = match first { .Replies { post_id } => post_id == "1", _ => false }
+    assert first_ok
+    let .Ok(second) = std.sync.Channel.try_recv(ui_ch) else { assert false }
+    let second_ok = match second { .Replies { post_id } => post_id == "2", _ => false }
+    assert second_ok
+    let .Ok(img_req) = std.sync.Channel.try_recv(img_ch) else { assert false }
+    let img_ok = match img_req { .Avatar { url } => url == "https://pbs.twimg.com/a.png", _ => false }
+    assert img_ok
+
+    std.sync.Sink.release(move ui_sink)
+    std.sync.Sink.release(move img_sink)
+    std.sync.Channel.release(ui_ch)
+    std.sync.Channel.release(img_ch)
+}
+
+test "avatar key uses url instead of handle to avoid unknown collision" {
+    let s = new_ui_state(.None, "", 1000u64)
+    apply_feed_page(mut s, true, TimelinePage {
+        posts: [
+            mk_test_post("2", "unknown", "https://pbs.twimg.com/u2.png", 1u64, "two"),
+            mk_test_post("1", "unknown", "https://pbs.twimg.com/u1.png", 1u64, "one"),
+        ],
+        bottom_cursor: "",
+    })
+    queue_next_avatars(mut s)
+    assert s.pending_img == 2u64
+    assert s.pending_img_reqs.len() == 2u64
+}
+
+test "derived post cache updates ticker and likes without full rebuild" {
+    let s = new_ui_state(.None, "", 1000u64)
+    apply_feed_page(mut s, true, TimelinePage {
+        posts: [mk_test_post("50", "dev", "", 999u64, "hello\nworld")],
+        bottom_cursor: "",
+    })
+    assert s.post_caches.len() == 1u64
+    assert s.post_caches[0].preview == "hello world"
+    assert s.post_caches[0].likes_lbl == "♥ 999"
+    assert !s.ticker_str.is_empty()
+
+    let _ = apply_bg_res_non_image(mut s, BgRes.LikeDone { post_id: "50", ok: true, err: "" })
+    assert s.post_caches[0].likes_lbl == "♥ 1.0k"
+}
+
+test "next_img_retry_sec tracks earliest remaining retry and LoadFeed resets poll timer" {
+    let s = new_ui_state(.None, "", 1000u64)
+    let u1 = "https://pbs.twimg.com/a1.png"
+    let u2 = "https://pbs.twimg.com/a2.png"
+    record_img_fail(mut s, u1)
+    assert s.next_img_retry_sec == 1000u64 + IMG_RETRY_BACKOFF_SECS
+
+    s.now_sec = 1020u64
+    record_img_fail(mut s, u2)
+    assert s.next_img_retry_sec == 1060u64
+
+    s.now_sec = 1060u64
+    s.avatars_dirty = false
+    assert advance_img_retry_timer(mut s)
+    assert s.avatars_dirty
+    assert s.next_img_retry_sec == 1080u64
+    assert can_fetch_img_url(s, false, u1)
+    assert !can_fetch_img_url(s, false, u2)
+
+    s.now_sec = 1080u64
+    s.avatars_dirty = false
+    assert advance_img_retry_timer(mut s)
+    assert s.avatars_dirty
+    assert s.next_img_retry_sec == 0u64
+    assert can_fetch_img_url(s, false, u2)
+
+    s.last_poll_sec = 900u64
+    s.feed_gen = 3u64
+    s.use_latest = true
+    let _ = apply_bg_res_non_image(mut s, BgRes.LoadFeedOk {
+        feed_gen: 3u64,
+        use_latest: true,
+        page: TimelinePage { posts: [mk_test_post("77", "dev", "", 1u64, "hi")], bottom_cursor: "" },
+    })
+    assert s.last_poll_sec == 1080u64
+}

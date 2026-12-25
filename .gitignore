@@ -1,0 +1,58 @@
+# Blood build & package cache
+.blood/
+
+# Compiled binaries & native artifacts
+/xterm
+a.out
+build/
+dist/
+target/
+*.dSYM/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.dylib
+*.so
+core
+core.*
+
+# Secrets & local credentials (never commit)
+auth.json
+*.auth.json
+auth.*.json
+!auth.example.json
+cookies.json
+cookies.txt
+cookies.sqlite*
+*_cookies.*
+session.*
+token.*
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+secrets.*
+
+# Logs, backups & temp files
+*.log
+*.bak
+*.orig
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
