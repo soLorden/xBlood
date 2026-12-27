@@ -299,14 +299,6 @@ fn refresh_ago_caches(mut s: UiState) {
     s.ui_rev += 1u64
 }
 
-fn find_post_index_by_id(posts: Vec<Post>, post_id: str) -> Option<u64> {
-    if post_id.is_empty() { return .None }
-    for i in 0..posts.len() {
-        if posts[i].id == post_id { return .Some(i) }
-    }
-    .None
-}
-
 fn sort_posts_in_place(mut s: UiState) {
     if s.sort_latest { sort_posts_latest(mut s.posts) } else { sort_posts_popular(mut s.posts) }
 }
@@ -1524,21 +1516,26 @@ fn apply_feed_page(mut s: UiState, use_latest: bool, page: TimelinePage) {
     queue_selected_media(mut s)
 }
 
-fn apply_load_more_page(mut s: UiState, page: TimelinePage) -> u64 {
+fn append_unique_posts(mut s: UiState, incoming: Vec<Post>) -> (str, u64) {
     let seen = Set.new<str>()
     for i in 0..s.posts.len() {
         if !s.posts[i].id.is_empty() { let _ = seen.insert(s.posts[i].id.clone()) }
     }
     let sel_id = if s.selected < s.posts.len() { s.posts[s.selected].id.clone() } else { "" }
     let added = 0u64
-    for i in 0..page.posts.len() {
-        let p = page.posts[i]
+    for i in 0..incoming.len() {
+        let p = incoming[i]
         if p.id.is_empty() || !seen.contains(p.id) {
             if !p.id.is_empty() { let _ = seen.insert(p.id.clone()) }
             s.posts.push(p.clone())
             added += 1u64
         }
     }
+    (sel_id, added)
+}
+
+fn apply_load_more_page(mut s: UiState, page: TimelinePage) -> u64 {
+    let (sel_id, added) = append_unique_posts(mut s, page.posts)
     s.bottom_cursor = page.bottom_cursor.clone()
     s.load_more_inflight = false
     if added > 0u64 {
@@ -1553,20 +1550,7 @@ fn apply_load_more_page(mut s: UiState, page: TimelinePage) -> u64 {
 }
 
 fn apply_poll_page(mut s: UiState, page: TimelinePage) -> u64 {
-    let seen = Set.new<str>()
-    for i in 0..s.posts.len() {
-        if !s.posts[i].id.is_empty() { let _ = seen.insert(s.posts[i].id.clone()) }
-    }
-    let sel_id = if s.selected < s.posts.len() { s.posts[s.selected].id.clone() } else { "" }
-    let added = 0u64
-    for i in 0..page.posts.len() {
-        let p = page.posts[i]
-        if p.id.is_empty() || !seen.contains(p.id) {
-            if !p.id.is_empty() { let _ = seen.insert(p.id.clone()) }
-            s.posts.push(p.clone())
-            added += 1u64
-        }
-    }
+    let (sel_id, added) = append_unique_posts(mut s, page.posts)
     if added == 0u64 { return 0u64 }
     sort_posts_in_place(mut s)
     if s.posts.len() > MAX_POSTS_CAP {

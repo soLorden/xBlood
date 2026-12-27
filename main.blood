@@ -2,10 +2,6 @@ namespace xterm
 
 @derive(Copy)
 enum Msg {
-    SelectNext,
-    SelectPrev,
-    ToggleReplies,
-    Refresh,
     BgReady,
 }
 
@@ -163,16 +159,6 @@ fn selected_post_id(s: AppState) -> str {
     if s.selected < s.posts.len() { s.posts[s.selected].id.clone() } else { "" }
 }
 
-fn find_post_index(posts: Vec<Post>, post_id: str) -> Option<u64> {
-    if post_id.is_empty() { return .None }
-    for i in 0..posts.len() {
-        if posts[i].id == post_id {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
 fn sort_posts_mode(mut posts: Vec<Post>, sort_latest: bool) {
     if sort_latest {
         sort_posts_latest(mut posts)
@@ -207,7 +193,7 @@ fn merge_posts_dedup(existing: Vec<Post>, incoming: Vec<Post>) -> (Vec<Post>, u6
 
 fn restore_selection(mut s: AppState, sel_id: str) {
     if !sel_id.is_empty() {
-        if find_post_index(s.posts, sel_id) is .Some(idx) {
+        if find_post_index_by_id(s.posts, sel_id) is .Some(idx) {
             s.selected = idx
             return
         }
@@ -319,25 +305,6 @@ fn image_to_half_blocks(im: image.Image, max_cols: u32, max_rows: u32, bg_rgb: u
     HalfBlockImage { w: dst_w, rows: rows, cells: cells }
 }
 
-fn fetch_initial(auth: Option<XAuth>) -> (Vec<Post>, str, bool, str, str) needs { http.Client } {
-    if auth is .Some(a) {
-        let use_latest = !a.effective_latest_graphql_id().is_empty()
-        let mode = feed_mode_label(use_latest)
-        let res: Option<TimelinePage> = try fetch_home_timeline_page(a, 20, "", use_latest)
-        if res is .Some(page) {
-            let posts = page.posts
-            sort_posts_latest(mut posts)
-            if !posts.is_empty() {
-                return (posts, page.bottom_cursor, use_latest, "Loaded ${posts.len()} posts (${mode} · RECENT)", mode)
-            }
-            return ([], page.bottom_cursor, use_latest, "X returned 0 posts (${mode}) — press [r] to retry or [f] to switch tab", mode)
-        }
-        return ([], "", use_latest, "X timeline request failed — check auth_token/ct0 or graphql_id, press [r] to retry", mode)
-    }
-
-    ([], "", true, "No keys found — follow setup guide, then press r", "SETUP")
-}
-
 fn apply_feed_ok(mut s: AppState, posts: Vec<Post>, bottom_cursor: str, use_latest: bool, gen: u64, now_sec: u64) -> bool {
     if gen != s.feed_gen { return false }
     if now_sec > 0u64 { s.now_sec = now_sec }
@@ -411,7 +378,7 @@ fn apply_replies_err(mut s: AppState, post_id: str) -> bool {
 fn apply_like_ok(mut s: AppState, post_id: str) {
     if !s.liked_ids.contains(post_id) {
         let _ = s.liked_ids.insert(post_id.clone())
-        if find_post_index(s.posts, post_id) is .Some(idx) {
+        if find_post_index_by_id(s.posts, post_id) is .Some(idx) {
             s.posts[idx].likes += 1u64
         }
     }
@@ -421,7 +388,7 @@ fn apply_like_ok(mut s: AppState, post_id: str) {
 fn apply_repost_ok(mut s: AppState, post_id: str) {
     if !s.reposted_ids.contains(post_id) {
         let _ = s.reposted_ids.insert(post_id.clone())
-        if find_post_index(s.posts, post_id) is .Some(idx) {
+        if find_post_index_by_id(s.posts, post_id) is .Some(idx) {
             s.posts[idx].reposts += 1u64
         }
     }
@@ -943,61 +910,6 @@ fn draw(mut s: AppState, mut v: tui.View<Msg>) {
     }
 }
 
-fn update(mut s: AppState, msg: Msg) -> tui.Action needs { http.Client } {
-    match msg {
-        .SelectNext => {
-            if s.selected + 1u64 < s.posts.len() {
-                s.selected += 1u64
-                reset_selection_ephemera(mut s)
-            }
-            .Redraw
-        }
-        .SelectPrev => {
-            if s.selected > 0u64 {
-                s.selected -= 1u64
-                reset_selection_ephemera(mut s)
-            }
-            .Redraw
-        }
-        .ToggleReplies => {
-            if s.selected < s.posts.len() {
-                let p = s.posts[s.selected]
-                if s.show_replies && s.replies_for_id == p.id && s.replies_loaded {
-                    s.show_replies = false
-                    s.status = "Collapsed replies"
-                } else if s.replies_for_id == p.id && s.replies_loaded {
-                    s.show_replies = true
-                    s.status = "Showing ${fmt_count(s.replies.len())} replies"
-                } else {
-                    let res: Option<Vec<Post>> = try fetch_replies(p.id)
-                    if res is .Some(reps) {
-                        let _ = apply_replies_ok(mut s, p.id, reps, s.now_sec)
-                    } else {
-                        let _ = apply_replies_err(mut s, p.id)
-                    }
-                }
-            }
-            .Redraw
-        }
-        .Refresh => {
-            let (posts, cursor, use_latest, status, mode) = fetch_initial(s.auth)
-            s.posts = posts
-            s.bottom_cursor = cursor
-            s.use_latest = use_latest
-            s.selected = 0u64
-            s.replies = []
-            s.replies_for_id = ""
-            s.replies_loaded = false
-            s.replies_loading = false
-            reset_selection_ephemera(mut s)
-            s.status = status
-            s.mode = mode
-            .Redraw
-        }
-        .BgReady => .Redraw,
-    }
-}
-
 fn is_ctrl_c_key(code: u32, mods: u8) -> bool {
     if code == 3u32 && (mods & (terminal.MOD_ALT | terminal.MOD_SUPER)) == 0u8 {
         return true
@@ -1433,7 +1345,6 @@ pub fn main() -> u8 {
                             }
                             .Redraw
                         }
-                        other => update(mut s, other),
                     }
                 },
                 { mut s, ev, _ =>
@@ -1488,7 +1399,9 @@ priv fn test_auth() -> XAuth {
 }
 
 test "tui renders posts and navigates" {
-    provide { http.Client.Stub(.empty()) } {
+    let req_ch = std.sync.Channel.unbounded<TuiBgReq>()
+    let req_sink = req_ch.sink()
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
         let posts: Vec<Post> = [
             test_post("1", "alice", "first post", 3u64),
             test_post("2", "bob", "second post", 9u64),
@@ -1499,18 +1412,20 @@ test "tui renders posts and navigates" {
         assert app.contains("@alice")
         assert app.contains("first post")
 
-        let _ = update(mut state, .SelectNext)
+        let _ = on_key_async(mut state, terminal.Event.Key { code: 'j', mods: 0u8, kind: terminal.KEY_PRESS }, req_sink)
         app.draw { mut v => draw(mut state, mut v) }
         assert app.contains("second post")
 
-        let _ = update(mut state, .SelectPrev)
+        let _ = on_key_async(mut state, terminal.Event.Key { code: 'k', mods: 0u8, kind: terminal.KEY_PRESS }, req_sink)
         app.draw { mut v => draw(mut state, mut v) }
         assert app.contains("first post")
 
-        // SelectPrev clamps at 0
-        let _ = update(mut state, .SelectPrev)
+        // k clamps at 0
+        let _ = on_key_async(mut state, terminal.Event.Key { code: 'k', mods: 0u8, kind: terminal.KEY_PRESS }, req_sink)
         assert state.selected == 0u64
     }
+    std.sync.Sink.release(move req_sink)
+    std.sync.Channel.release(req_ch)
 }
 
 test "tui setup screen omits XTERM and shows key instructions" {
@@ -1536,8 +1451,9 @@ test "tui setup screen omits XTERM and shows key instructions" {
 }
 
 test "tui replies open cache error and optimistic reply rules" {
-    let sample_reps = r#"{"code":200,"replies":[{"id":"555","text":"nice reply","created_at":"2026-12-25","likes":3,"retweets":0,"author":{"name":"Dev","screen_name":"dev1"}}]}"#
-    provide { http.Client.Stub(.empty()) } {
+    let req_ch = std.sync.Channel.unbounded<TuiBgReq>()
+    let req_sink = req_ch.sink()
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
         let posts: Vec<Post> = [
             test_post("100", "alice", "post one", 1u64),
             test_post("200", "bob", "post two", 2u64),
@@ -1559,9 +1475,11 @@ test "tui replies open cache error and optimistic reply rules" {
         assert !state.replies_loaded
         assert !state.show_replies
 
-        // Fetch replies succeeds
-        http.ClientStubCtrl.on_get("/2/conversation/100", 200, sample_reps)
-        let _ = update(mut state, .ToggleReplies)
+        // Pressing e queues Replies request, then applying response shows them
+        let _ = on_key_async(mut state, terminal.Event.Key { code: 'e', mods: 0u8, kind: terminal.KEY_PRESS }, req_sink)
+        assert state.replies_loading
+        assert state.replies_for_id == "100"
+        assert apply_replies_ok(mut state, "100", [test_post("555", "dev1", "nice reply", 3u64)], 15u64)
         assert state.show_replies
         assert state.replies_loaded
         assert state.replies_for_id == "100"
@@ -1574,21 +1492,23 @@ test "tui replies open cache error and optimistic reply rules" {
         assert state.replies.len() == 2u64
 
         // Moving to another post hides reply count for old post
-        let _ = update(mut state, .SelectNext)
+        let _ = on_key_async(mut state, terminal.Event.Key { code: 'j', mods: 0u8, kind: terminal.KEY_PRESS }, req_sink)
         app.draw { mut v => draw(mut state, mut v) }
         assert !app.contains("REPLIES (2)")
         assert app.contains("[e] replies")
 
         // Moving back re-opens cached replies cleanly
-        let _ = update(mut state, .SelectPrev)
-        let _ = update(mut state, .ToggleReplies)
+        let _ = on_key_async(mut state, terminal.Event.Key { code: 'k', mods: 0u8, kind: terminal.KEY_PRESS }, req_sink)
+        let _ = on_key_async(mut state, terminal.Event.Key { code: 'e', mods: 0u8, kind: terminal.KEY_PRESS }, req_sink)
         assert state.show_replies
         assert state.replies.len() == 2u64
 
         // Pressing again collapses
-        let _ = update(mut state, .ToggleReplies)
+        let _ = on_key_async(mut state, terminal.Event.Key { code: 'e', mods: 0u8, kind: terminal.KEY_PRESS }, req_sink)
         assert !state.show_replies
     }
+    std.sync.Sink.release(move req_sink)
+    std.sync.Channel.release(req_ch)
 }
 
 test "tui sort load more dedup and selection preservation" {
